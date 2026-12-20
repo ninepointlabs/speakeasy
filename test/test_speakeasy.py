@@ -98,6 +98,13 @@ class Pure(unittest.TestCase):
         self.assertNotIn("fix it", argv)  # the prompt is typed in, never an argument
         self.assertEqual(typed, "fix it")
 
+    def test_claude_settings_keep_hooks_on_when_the_user_disabled_them(self):
+        argv, _ = se.build_command(make_task(), se.agent_by_id("claude"))
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        self.assertIs(settings["disableAllHooks"], False)
+        self.assertEqual(set(settings["hooks"]), {"SessionStart", "UserPromptSubmit", "PostToolUse",
+                                                  "PermissionRequest", "Notification", "Stop"})
+
     def test_codex_command_sets_notify(self):
         argv, _ = se.build_command(make_task(agent="codex"), se.agent_by_id("codex"))
         notify = [a for a in argv if a.startswith("notify=")][0]
