@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.3
 
+- Claude Code tasks report their status even when your own Claude settings
+  have `"disableAllHooks": true`. That setting also silenced the hooks
+  Speakeasy passes with `--settings`, so the bar never saw a task working,
+  waiting or done. Speakeasy now passes `"disableAllHooks": false` for its own
+  sessions; hooks in your own settings run in those sessions too. Found by
+  Exori on X.
 - A config.json that isn't valid JSON (or isn't an object) now prints a
   warning naming the file and the error, then runs with the defaults.
   `set` and `agents --hide/--show` refuse to write over it instead of

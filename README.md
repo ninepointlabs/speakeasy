@@ -392,7 +392,9 @@ on the machine can see it. Every built-in agent uses `keys`.
 - A small wrapper starts the agent inside that session, records its exit, and,
   for agents without hooks, watches the screen for going quiet.
 - Claude Code gets its hooks through `--settings` for that session only. Your
-  own Claude settings files are not touched. Codex gets its `notify` program
+  own Claude settings files are not touched. If they set `disableAllHooks`,
+  that is overridden inside Speakeasy tasks, so any hooks of your own run
+  there too. Codex gets its `notify` program
   through `-c` the same way.
 - `open` attaches a terminal to the session. On Hyprland it focuses a window
   that is already showing the task instead of opening a second one.

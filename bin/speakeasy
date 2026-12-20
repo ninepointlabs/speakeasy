@@ -30,7 +30,7 @@ import threading
 import textwrap
 import time
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 SOCKET = "speakeasy"
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "speakeasy")
@@ -769,7 +769,10 @@ def claude_hooks(tid):
     def hook(event):
         return [{"hooks": [{"type": "command",
                             "command": " ".join(shlex.quote(x) for x in [sys.executable, SELF, "hook", tid, event])}]}]
-    return {"hooks": {name: hook(name) for name in
+    # A user's own "disableAllHooks": true also silences hooks passed with
+    # --settings unless --settings says otherwise (measured on Claude Code 2.1.353).
+    return {"disableAllHooks": False,
+            "hooks": {name: hook(name) for name in
                       ("SessionStart", "UserPromptSubmit", "PostToolUse", "PermissionRequest", "Notification", "Stop")}}
 
 
