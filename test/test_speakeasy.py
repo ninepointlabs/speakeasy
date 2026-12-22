@@ -463,7 +463,12 @@ class About(unittest.TestCase):
                 self.assertIn(host, se.PRIVACY, f"{name} names {host}")
         networking = re.findall(r"^\s*(?:import|from)\s+(socket|ssl|urllib|http|requests|httpx|aiohttp|ftplib|smtplib|xmlrpc|websocket)",
                                 code["bin/speakeasy"], re.M)
-        self.assertEqual(networking, [], "bin/speakeasy now imports a network module; update PRIVACY")
+        # urllib is there for webhooks the user adds; PRIVACY names that exception.
+        self.assertTrue(set(networking) <= {"urllib"}, "bin/speakeasy now imports a network module; update PRIVACY")
+        self.assertIn("webhook you add yourself", se.PRIVACY)
+        webhook = code["bin/speakeasy"].split("def deliver_webhook(")[1].split("\ndef ")[0]
+        self.assertEqual(len(re.findall(r"^\s*import urllib", webhook, re.M)), len(networking),
+                         "urllib is imported outside deliver_webhook")
         for qml in ("Panel.qml", "BarWidget.qml"):
             for api in ("XMLHttpRequest", "WebSocket", "NetworkRequest"):
                 self.assertNotIn(api, code[qml], f"{qml} uses {api}; update PRIVACY")
@@ -505,7 +510,7 @@ class Mcp(unittest.TestCase):
         self.assertEqual([x["id"] for x in replies], [1, 2, 3, None])
         self.assertEqual(replies[0]["result"]["protocolVersion"], "2025-03-26")
         self.assertEqual({t["name"] for t in replies[1]["result"]["tools"]},
-                         {"list_agents", "find_repo", "create_task", "list_tasks"})
+                         {"list_agents", "find_repo", "create_task", "list_tasks", "events"})
         self.assertEqual(replies[2]["error"]["code"], -32601)
         self.assertEqual(replies[3]["error"]["code"], -32700)
 
@@ -672,7 +677,7 @@ class Cli(unittest.TestCase):
             se.main(["--help"])
         text = out.getvalue()
         self.assertIn("send", text)
-        for word in ("SUPPRESS", "hook", "_run", "_notify"):
+        for word in ("SUPPRESS", "hook", "_run", "_notify", "_deliver"):
             self.assertNotIn(word, text)
 
     def test_interactive_new_needs_a_terminal(self):
@@ -1084,6 +1089,379 @@ class GuardEndToEnd(unittest.TestCase):
         self.assertEqual(t["detail"], "Stopped: 4 files / 4 lines changed (limit 2 / off)")
         # The interrupt itself is checked in Guard: the wrapper inside tmux
         # talks to the real socket name, not this test's.
+
+
+# ------------------------------------------------------------------ events --
+
+SECRET = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw"
+
+
+def task_events(tid, kind=None):
+    return [e for e in se.read_events() if (e.get("task") or {}).get("id") == tid
+            and (kind is None or e["event"] == kind)]
+
+
+class Events(unittest.TestCase):
+    def setUp(self):
+        self.saved = se.load_json(se.CONFIG_PATH, {})
+        self.dispatched = []
+        patch = mock.patch.object(se, "dispatch", lambda ev, names: self.dispatched.append((ev["event"], names)))
+        patch.start()
+        self.addCleanup(patch.stop)
+        tmux = mock.patch.object(se, "tmux", side_effect=quiet_tmux)
+        tmux.start()
+        self.addCleanup(tmux.stop)
+
+    def tearDown(self):
+        se.write_json(se.CONFIG_PATH, self.saved)
+        os.environ.pop("SE_TEST_SECRET", None)
+
+    def sinks(self, **sinks):
+        cfg = dict(self.saved)
+        cfg["sinks"] = sinks
+        se.write_json(se.CONFIG_PATH, cfg)
+
+    def cli(self, *args, stdin=""):
+        out, err = io.StringIO(), io.StringIO()
+        old = sys.stdin
+        sys.stdin = io.StringIO(stdin)
+        code = 0
+        try:
+            with mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err):
+                se.main(list(args))
+        except SystemExit as e:
+            code = e.code
+        finally:
+            sys.stdin = old
+        return code, out.getvalue(), err.getvalue()
+
+    # shape and de-duplication
+
+    def test_event_shape(self):
+        repo = git_repo()
+        subprocess.run(["git", "-C", repo, "checkout", "-q", "-b", "feature/x"], check=True, env=GIT_ENV)
+        task = se.start_task(se.config(), "fake", "big", "", "Shape", "do it", repo)
+        se.update_task(task["id"], status="needs-you", detail="Wants to run: ls", pendingAsk="run: ls",
+                       needsReason="permission")
+        started, needs = task_events(task["id"])
+        self.assertEqual((started["event"], needs["event"]), ("task.started", "task.needs_you"))
+        self.assertEqual(list(needs)[:7], ["v", "seq", "id", "event", "time", "reason", "task"])
+        self.assertEqual(needs["v"], 1)
+        self.assertEqual(needs["seq"], started["seq"] + 1)
+        self.assertRegex(needs["id"], r"^evt_[0-9a-f]{16}$")
+        self.assertIsNotNone(se.dt.datetime.fromisoformat(needs["time"]).tzinfo)
+        self.assertEqual(needs["reason"], "permission")
+        self.assertEqual(set(needs["task"]), set(se.EVENT_TASK_KEYS))
+        self.assertEqual((needs["task"]["status"], needs["task"]["pendingAsk"], needs["task"]["model"]),
+                         ("needs-you", "run: ls", "big"))
+        self.assertEqual(needs["git"], {"branch": "feature/x"})
+        self.assertNotIn("prompt", needs["task"])  # the description stays in the task record
+        self.assertNotIn("screen_tail", needs)
+        # A PR URL seen on the screen (or in the detail) rides along.
+        se.remember_pr_url(task["id"], "opened https://github.com/acme/app/pull/42 ok")
+        se.update_task(task["id"], status="ready")
+        self.assertEqual(task_events(task["id"], "task.done")[0]["git"]["pr_url"], "https://github.com/acme/app/pull/42")
+        outside = se.start_task(se.config(), "fake", "", "", "No git", "x", tempfile.mkdtemp(dir=TMP))
+        os.environ["GIT_CEILING_DIRECTORIES"] = TMP
+        self.assertNotIn("git", task_events(outside["id"])[0])
+
+    def test_each_state_change_is_announced_once(self):
+        tid = make_task("e00001", status="running")["id"]
+        perm = {"notification_type": "permission_prompt", "message": "Claude needs your permission"}
+        hook(tid, "Notification", perm)
+        hook(tid, "Notification", perm)
+        hook(tid, "Notification", {"notification_type": "idle_prompt", "message": "waiting"})
+        hook(tid, "PostToolUse", {"tool_name": "Read"})
+        hook(tid, "Stop", {"last_assistant_message": "All done"})
+        hook(tid, "Stop", {"last_assistant_message": "All done again"})
+        hook(tid, "UserPromptSubmit")
+        hook(tid, "Stop", {"last_assistant_message": "Second turn"})
+        kinds = [(e["event"], e["reason"]) for e in task_events(tid)]
+        self.assertEqual(kinds, [("task.needs_you", "permission"), ("task.done", "turn_finished"),
+                                 ("task.done", "turn_finished")])
+        se.update_task(tid, status="exited", exitCode=3)
+        se.update_task(tid, status="exited", exitCode=3)
+        exited = task_events(tid, "task.exited")
+        self.assertEqual(len(exited), 1)
+        self.assertEqual((exited[0]["reason"], exited[0]["task"]["exitCode"]), ("exited", 3))
+
+    def test_stop_is_an_exit_with_reason_stopped(self):
+        t = make_task("e00002", status="running")
+        se.stop_task(t)
+        se.reconcile([se.load_task("e00002")])
+        self.assertEqual([(e["event"], e["reason"]) for e in task_events("e00002")], [("task.exited", "stopped")])
+
+    def test_limit_trip_is_one_event_that_needs_you_sinks_hear(self):
+        self.sinks(nyou={"type": "command", "command": ["true"], "events": ["needs_you"], "default": True},
+                   done={"type": "command", "command": ["true"], "events": ["done"], "default": True})
+        tid = make_task("e00003", status="running")["id"]
+        se.update_task(tid, status="needs-you", detail="Stopped", limitTripped=True, limitHold=True,
+                       needsReason="limit_tripped")
+        self.assertEqual([e["event"] for e in task_events(tid)], ["task.limit_tripped"])
+        self.assertEqual(self.dispatched, [("task.limit_tripped", ["nyou"])])
+
+    def test_trust_dialog_reason(self):
+        self.assertEqual(se.blocking_reason("Asks whether to trust this folder."), "trust")
+        self.assertEqual(se.blocking_reason("Waiting on a question."), "question")
+
+    # filters and routing
+
+    def test_filters(self):
+        ev = {"event": "task.done", "task": {"agent": "codex"}}
+        self.assertTrue(se.sink_wants({}, ev))  # default filter
+        self.assertFalse(se.sink_wants({}, {"event": "task.started", "task": {}}))
+        self.assertTrue(se.sink_wants({"events": ["started", "done"]}, ev))
+        self.assertTrue(se.sink_wants({"events": "all"}, {"event": "task.started", "task": {}}))
+        self.assertFalse(se.sink_wants({"events": ["needs_you"]}, ev))
+        self.assertTrue(se.sink_wants({"events": ["done"], "agents": ["codex"]}, ev))
+        self.assertFalse(se.sink_wants({"events": ["done"], "agents": ["claude"]}, ev))
+
+    def test_report_to_routing(self):
+        self.sinks(everyone={"type": "command", "command": ["true"], "default": True},
+                   hermes={"type": "command", "command": ["true"]},
+                   other={"type": "command", "command": ["true"]})
+        code, _, err = self.cli("new", "-a", "fake", "-t", "x", "-p", "y", "-C", TMP, "--report-to", "nope")
+        self.assertEqual(code, 1)
+        self.assertIn("no sink named 'nope'", err)
+        code, out, _ = self.cli("new", "--json", "-a", "fake", "-C", TMP, "--stdin-json",
+                                stdin=json.dumps({"title": "Routed", "prompt": "p", "reportTo": ["hermes"]}) + "\n")
+        task = json.loads(out)
+        self.assertEqual(task["reportTo"], ["hermes"])
+        self.dispatched.clear()
+        se.update_task(task["id"], status="ready")
+        self.assertEqual(self.dispatched, [("task.done", ["everyone", "hermes"])])
+        self.assertEqual(task_events(task["id"], "task.done")[0]["task"]["reportTo"], ["hermes"])
+        code, out, _ = self.cli("new", "--json", "-a", "fake", "-t", "Plain", "-p", "p", "-C", TMP)
+        self.dispatched.clear()
+        se.update_task(json.loads(out)["id"], status="ready")
+        self.assertEqual(self.dispatched, [("task.done", ["everyone"])])
+
+    def test_mcp_report_to_and_events_cursor(self):
+        self.sinks(bot={"type": "command", "command": ["true"]})
+        with self.assertRaises(se.TaskError):
+            se.mcp_create_task({"title": "t", "description": "d", "agent": "fake", "cwd": TMP,
+                                "report_to": ["missing"]}, "Bot")
+        r = se.mcp_create_task({"title": "t", "description": "d", "agent": "fake", "cwd": TMP,
+                                "report_to": ["bot"]}, "Bot")
+        self.assertEqual(r["reportTo"], ["bot"])
+        cursor = r["cursor"]
+        se.update_task(r["id"], status="needs-you", needsReason="question")
+        got = se.mcp_events({"since": cursor}, "Bot")
+        self.assertEqual([e["event"] for e in got["events"]], ["task.needs_you"])
+        self.assertEqual(se.mcp_events({"since": got["cursor"]}, "Bot")["events"], [])
+        mine = se.mcp_events({"task": r["id"]}, "Bot")["events"]
+        self.assertEqual([e["event"] for e in mine], ["task.started", "task.needs_you"])
+        self.assertEqual(len(se.mcp_events({"limit": 1}, "Bot")["events"]), 1)
+        self.assertTrue(se.mcp_events({"limit": 1}, "Bot")["more"])
+        reply = se.mcp_handle({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                               "params": {"name": "events", "arguments": {"since": -1}}}, {})
+        self.assertTrue(reply["result"]["isError"])
+
+    # delivery
+
+    def test_command_sink_gets_the_event_on_stdin(self):
+        out = os.path.join(tempfile.mkdtemp(dir=TMP), "got.json")
+        sink = {"type": "command", "command": ["sh", "-c", 'cat > "$1"; echo "$SPEAKEASY_EVENT" >> "$1.env"', "sh", out]}
+        tid = make_task("e00004", status="running")["id"]
+        ev = se.emit(se.load_task(tid), "task.done", "turn_finished")
+        self.assertEqual(se.deliver("cmd", sink, ev), "")
+        with open(out) as f:
+            self.assertEqual(json.load(f), ev)
+        with open(out + ".env") as f:
+            self.assertEqual(f.read().strip(), "task.done")
+        # Screen lines only when asked for.
+        with mock.patch.object(se, "capture", return_value="one\n\n two\nthree\n"):
+            se.deliver("cmd", dict(sink, includeScreen=2), ev)
+        with open(out) as f:
+            self.assertEqual(json.load(f)["screen_tail"], " two\nthree")
+        self.assertIn("status 4", se.deliver("cmd", {"type": "command", "command": ["sh", "-c", "exit 4"]}, ev))
+        with mock.patch.object(se, "COMMAND_TIMEOUT", 0.3):
+            self.assertIn("timed out", se.deliver("cmd", {"type": "command", "command": ["sleep", "5"]}, ev))
+        self.assertIn("could not run", se.deliver("cmd", {"type": "command", "command": ["/nonexistent/x"]}, ev))
+
+    def test_deliver_worker_logs_failures_by_sink_name(self):
+        self.sinks(bad={"type": "command", "command": ["sh", "-c", "exit 2"]})
+        ev = se.emit(make_task("e00005"), "task.done", "turn_finished")
+        self.cli("_deliver", stdin=json.dumps({"event": ev, "sinks": ["bad"]}))
+        fail = [e for e in se.read_events() if e["event"] == "sink.failed" and e.get("for") == ev["id"]]
+        self.assertEqual(len(fail), 1)
+        self.assertEqual((fail[0]["sink"], fail[0]["forEvent"], fail[0]["error"]), ("bad", "task.done", "exited with status 2"))
+        # A failure is never delivered anywhere (no loops).
+        self.assertEqual(se.matching_sinks({"sinks": {"x": {"default": True, "events": "all"}}}, fail[0]), [])
+
+    def test_standard_webhooks_reference_vector(self):
+        key, err = se.secret_key({"secretEnv": "SE_TEST_SECRET"})
+        self.assertIsNone(key)
+        self.assertIn("SE_TEST_SECRET", err)
+        os.environ["SE_TEST_SECRET"] = SECRET
+        key, err = se.secret_key({"secretEnv": "SE_TEST_SECRET"})
+        self.assertEqual(err, "")
+        self.assertEqual(se.webhook_signature(key, "msg_p5jXN8AQM9LWM0D4loKWxJek", 1614265330, '{"test": 2432232314}'),
+                         "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE=")
+
+    def test_webhook_signed_post_with_retries(self):
+        server, got = webhook_server(statuses=[500, 200])
+        path = os.path.join(tempfile.mkdtemp(dir=TMP), "secret")
+        with open(path, "w") as f:
+            f.write(SECRET + "\n")
+        sink = {"type": "webhook", "url": f"http://127.0.0.1:{server.server_port}/hook?token=SECRETTOKEN",
+                "secretFile": path}
+        ev = se.emit(make_task("e00006"), "task.done", "turn_finished")
+        sleeps = []
+        self.assertEqual(se.deliver_webhook("hook", sink, json.dumps(ev), ev, sleep=sleeps.append), "")
+        self.assertEqual(sleeps, [1])
+        self.assertEqual(len(got), 2)
+        headers, body = got[-1]
+        self.assertEqual(json.loads(body), ev)
+        self.assertEqual(headers["webhook-id"], ev["id"])
+        verify_signature(self, headers, body)
+        # A refusal is not retried; a dead receiver is, 3 times.
+        server2, got2 = webhook_server(statuses=[403])
+        sleeps.clear()
+        err = se.deliver_webhook("hook", dict(sink, url=f"http://127.0.0.1:{server2.server_port}/"), "{}", ev,
+                                 sleep=sleeps.append)
+        self.assertEqual((err, sleeps), ("HTTP 403 after 1 attempt", []))
+        server2.shutdown()
+        server2.server_close()
+        err = se.deliver_webhook("hook", dict(sink, url=f"http://127.0.0.1:{server2.server_port}/"), "{}", ev,
+                                 sleep=sleeps.append)
+        self.assertIn("after 4 attempts", err)
+        self.assertEqual(sleeps, list(se.WEBHOOK_BACKOFF))
+        server.shutdown()
+        server.server_close()
+
+    def test_secrets_never_reach_the_log_or_sink_ls(self):
+        os.environ["SE_TEST_SECRET"] = SECRET
+        code, out, err = self.cli("sink", "add", "hook", "--webhook", "http://user:PASSWORD@127.0.0.1:9/x?token=URLTOKEN",
+                                  "--secret-env", "SE_TEST_SECRET", "--default")
+        self.assertEqual(code, 0, err)
+        code, _, err = self.cli("sink", "add", "bad", "--webhook", "https://x.invalid/", "--secret-env", SECRET)
+        self.assertEqual(code, 1)  # a secret pasted where the variable name goes is refused, not stored
+        ev = se.emit(make_task("e00007"), "task.done", "turn_finished")
+        with mock.patch.object(se, "WEBHOOK_BACKOFF", ()):
+            self.cli("_deliver", stdin=json.dumps({"event": ev, "sinks": ["hook"]}))
+            code, out2, err2 = self.cli("sink", "test", "hook")
+        self.assertEqual(code, 1)
+        listing = self.cli("sink", "ls")[1] + self.cli("sink", "ls", "--json")[1]
+        self.assertIn("SE_TEST_SECRET", listing)
+        with open(se.EVENTS_PATH) as f:
+            log = f.read()
+        self.assertIn('"sink": "hook"', log)
+        for text in (log, listing, out, err, out2, err2):
+            for secret in (SECRET, SECRET[6:], "PASSWORD", "URLTOKEN"):
+                self.assertNotIn(secret, text)
+        self.assertEqual(se.load_json(se.CONFIG_PATH, {})["sinks"]["hook"]["secretEnv"], "SE_TEST_SECRET")
+
+    def test_sink_commands(self):
+        code, out, err = self.cli("sink", "add", "log", "--command", "sh -c 'cat >> /dev/null'",
+                                  "--events", "needs_you,done", "--agents", "claude", "--include-screen", "5")
+        self.assertEqual(code, 0, err)
+        s = se.load_json(se.CONFIG_PATH, {})["sinks"]["log"]
+        self.assertEqual(s, {"type": "command", "command": ["sh", "-c", "cat >> /dev/null"],
+                             "events": ["needs_you", "done"], "agents": ["claude"], "includeScreen": 5})
+        self.assertEqual(self.cli("sink", "add", "log", "--command", "true")[0], 1)  # exists
+        self.assertEqual(self.cli("sink", "add", "x", "--command", "true", "--events", "bogus")[0], 1)
+        self.assertEqual(self.cli("sink", "add", "y")[0], 1)  # neither kind
+        self.assertEqual(self.cli("sink", "add", "z", "--command", "true", "--secret-env", "A")[0], 1)
+        self.assertEqual(self.cli("sink", "test", "log")[0], 0)
+        self.assertEqual(self.cli("sink", "add", "every", "--command", "true", "--events", "all")[0], 0)
+        self.assertEqual(se.load_json(se.CONFIG_PATH, {})["sinks"]["every"]["events"], ["all"])
+        self.assertIn("all", self.cli("sink", "ls")[1])
+        self.assertEqual(self.cli("sink", "rm", "log")[0], 0)
+        self.assertNotIn("log", se.load_json(se.CONFIG_PATH, {}).get("sinks", {}))
+
+    # stuck
+
+    def test_stuck_fires_once_until_the_status_changes(self):
+        old = (se.dt.datetime.now(se.dt.timezone.utc) - se.dt.timedelta(minutes=30)).isoformat(timespec="seconds")
+        tid = make_task("e00008", status="running", statusSince=old)["id"]
+        self.sinks()
+        se.check_stuck(tid)
+        se.check_stuck(tid)
+        self.assertEqual([e["event"] for e in task_events(tid)], ["task.stuck"])
+        se.update_task(tid, status="ready")
+        se.update_task(tid, status="running")
+        se.check_stuck(tid)  # just changed: not stuck
+        se.update_task(tid, statusSince=old)
+        se.check_stuck(tid)
+        self.assertEqual([e["event"] for e in task_events(tid)], ["task.stuck", "task.done", "task.stuck"])
+        cfg = dict(self.saved, stuckMinutes=0)
+        se.write_json(se.CONFIG_PATH, cfg)
+        tid2 = make_task("e00009", status="running", statusSince=old)["id"]
+        se.check_stuck(tid2)
+        self.assertEqual(task_events(tid2), [])
+        make_task("e0000a", status="ready", statusSince=old)
+        se.write_json(se.CONFIG_PATH, self.saved)
+        se.check_stuck("e0000a")
+        self.assertEqual(task_events("e0000a"), [])
+
+    # the log and `events`
+
+    def test_events_since_and_json(self):
+        tid = make_task("e0000b", status="running")["id"]
+        se.update_task(tid, status="needs-you")
+        se.update_task(tid, status="ready")
+        first, second = task_events(tid)
+        code, out, _ = self.cli("events", "--json", "--since", str(first["seq"]), "--task", tid)
+        self.assertEqual([json.loads(x)["id"] for x in out.splitlines()], [second["id"]])
+        code, out, _ = self.cli("events", "--json", "--since", first["id"], "--task", tid)
+        self.assertEqual([json.loads(x)["id"] for x in out.splitlines()], [second["id"]])
+        code, out, _ = self.cli("events", "--json", "--since", "2000-01-01T00:00:00Z", "--task", tid)
+        self.assertEqual(len(out.splitlines()), 2)
+        code, out, _ = self.cli("events", "--json", "--since", "2999-01-01T00:00:00+00:00")
+        self.assertEqual(out, "")
+        code, out, _ = self.cli("events", "-n", "1")
+        self.assertIn("task.done", out)
+        self.assertEqual(self.cli("events", "--since", "yesterday")[0], 1)
+
+    def test_log_rotates_and_numbers_keep_counting(self):
+        with mock.patch.object(se, "EVENTS_MAX_BYTES", 1):
+            a = se.emit(make_task("e0000c"), "task.done")
+            b = se.emit(make_task("e0000c"), "task.done")
+        self.assertEqual(b["seq"], a["seq"] + 1)
+        self.assertTrue(os.path.exists(se.EVENTS_PATH + ".1"))
+        self.assertEqual([e["id"] for e in task_events("e0000c")][-1], b["id"])
+        self.assertEqual(os.stat(se.EVENTS_PATH).st_mode & 0o777, 0o600)
+
+    def test_emit_survives_a_broken_sinks_entry(self):
+        cfg = dict(self.saved, sinks={"weird": {"default": True, "agents": 5}})
+        se.write_json(se.CONFIG_PATH, cfg)
+        ev = se.emit(make_task("e0000d"), "task.done")
+        self.assertEqual(ev["event"], "task.done")
+
+
+def webhook_server(statuses):
+    """A local HTTP server answering with `statuses` in turn; returns it and
+    the [(headers, body)] it received."""
+    import http.server
+    import threading as th
+    got, left = [], list(statuses)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            got.append(({k.lower(): v for k, v in self.headers.items()}, body))
+            self.send_response(left.pop(0) if len(left) > 1 else left[0])
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    th.Thread(target=server.serve_forever, daemon=True).start()
+    return server, got
+
+
+def verify_signature(test, headers, body):
+    """Checked the way a Standard Webhooks receiver does, independently of speakeasy's code."""
+    import base64
+    import hashlib
+    import hmac
+    key = base64.b64decode(SECRET[len("whsec_"):])
+    signed = f"{headers['webhook-id']}.{headers['webhook-timestamp']}.".encode() + body
+    want = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    test.assertIn("v1," + want, headers["webhook-signature"].split(" "))
+    test.assertLess(abs(time.time() - int(headers["webhook-timestamp"])), 300)
 
 
 if __name__ == "__main__":

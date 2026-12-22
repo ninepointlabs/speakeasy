@@ -45,6 +45,11 @@ name, with the ones that need you on top.
   the agent, model and effort, write the title and description, and start
   the task in the repo's local checkout. It shows up in your list like any
   other task.
+- **Hear back from tasks.** Every state change (needs you, done, exited,
+  stuck) is an event: tail `speakeasy events`, poll the MCP `events` tool,
+  or have Speakeasy run a program or call a signed webhook. Any agent or bot
+  that starts a task can be told how it went (see
+  [Hearing back from tasks](#hearing-back-from-tasks)).
 - **Keeps tasks small.** Give a task a limit on files or lines changed and
   it is stopped, and asks for you, when its change grows past it (see
   [Keeping tasks small](#keeping-tasks-small)).
@@ -310,6 +315,143 @@ speakeasy send login "continue"               # ... and let it carry on
   `["Escape"]`). Ctrl-C is not used by default because several agents quit
   on it when idle.
 
+## Hearing back from tasks
+
+Whoever starts a task (you, a bot, another agent) can be told the moment it
+needs someone or finishes, instead of polling `speakeasy ls`. Every change
+of state is an **event**, and every event:
+
+- is appended to `~/.local/state/speakeasy/events.jsonl` (one JSON object
+  per line, `0600`; it rotates to `events.jsonl.1` at 4 MB). Read it with
+  `speakeasy events`, or poll the MCP `events` tool;
+- goes to the **sinks** that want it: a program run with the event on
+  stdin, or a webhook.
+
+```bash
+speakeasy events                              # the last 20 events
+speakeasy events --follow --json              # stream them, one JSON object per line
+speakeasy events --since 41 --task login      # after event 41 (or an evt_ id, or 2026-12-22T10:00:00Z)
+```
+
+| Event | When |
+|---|---|
+| `task.started` | The task was created and its terminal started |
+| `task.needs_you` | It is blocked on you; `reason` says why: `permission`, `question`, `idle`, `trust`, `sign_in`, `review`, `attention` |
+| `task.done` | The agent finished its turn and is waiting for the next prompt |
+| `task.exited` | The agent process ended (`reason` `exited`, with `task.exitCode`), or you stopped it (`stopped`) |
+| `task.stuck` | Its status has not changed for `stuckMinutes` (default 20) while running. Once, until the status changes |
+| `task.limit_tripped` | The [change-size guard](#keeping-tasks-small) stopped it. This also means *needs you*: it is sent once, as this event, and a sink listening for `needs_you` gets it too |
+
+Each state change is sent once: a second "needs you" from the same prompt,
+or a repeated "done", says nothing new and sends nothing.
+
+```json
+{"v": 1, "seq": 42, "id": "evt_3f9a1c0d5e7b2a46", "event": "task.needs_you", "time": "2026-12-22T10:04:31+00:00",
+ "reason": "permission",
+ "task": {"id": "a1b2c3", "title": "Fix login", "agent": "claude", "model": "opus", "cwd": "/home/you/code/app",
+          "status": "needs-you", "detail": "Wants to run: npm test", "pendingAsk": "run: npm test",
+          "exitCode": null, "createdAt": "…", "updatedAt": "…", "reportTo": ["hermes"], "origin": "Hermes"},
+ "git": {"branch": "fix/login", "pr_url": "https://github.com/you/app/pull/12"}}
+```
+
+`git` is there when the task is in a git repository: `branch` is read from
+`.git/HEAD`, and `pr_url` is the last pull or merge request URL seen on the
+task's screen or in its status line (no network lookup), left out if there
+is none. A sink with `includeScreen: N` also gets `screen_tail`, the last N
+lines of the task's screen (never written to the log).
+
+### Sinks
+
+```bash
+speakeasy sink add NAME --command 'PROG [ARG...]' | --webhook URL [--secret-env VAR | --secret-file PATH]
+                        [--events needs_you,done,...|all] [--agents claude,codex] [--include-screen N] [--default]
+speakeasy sink ls                             # never shows a secret, or a URL's password or query
+speakeasy sink test NAME                      # send a test event now and say how it went
+speakeasy sink rm NAME
+```
+
+- A sink hears every task if it is `--default`, otherwise only the tasks
+  that name it: `speakeasy new … --report-to NAME[,NAME]`, `"reportTo":
+  [...]` in `--stdin-json`, or `report_to` in the MCP `create_task` tool.
+  That is how the program that started a task hears back about it.
+- `--events` defaults to everything but `started`.
+- A **command** is split into words like a shell would, but no shell runs
+  it. It gets the event JSON on stdin and `SPEAKEASY_EVENT`,
+  `SPEAKEASY_TASK` and `SPEAKEASY_SINK` in its environment, and has 10
+  seconds. It runs in your home folder.
+- A **webhook** gets the event POSTed as JSON (5 seconds per try, 3 retries
+  after 1, 3 and 9 seconds for errors and 5xx; a 4xx is not retried;
+  redirects are not followed). With a secret it is signed the
+  [Standard Webhooks](https://www.standardwebhooks.com/) way: `webhook-id`
+  (the event's `id`), `webhook-timestamp` and `webhook-signature: v1,<base64
+  HMAC-SHA256 of "id.timestamp.body">`, keyed with the base64 part of a
+  `whsec_<base64>` secret. The secret is read from the environment variable
+  or file you name, at send time; it is never stored in the config, printed
+  or logged. A file is the reliable choice: hooks run inside the agent, so
+  an environment variable must be set where tmux was first started.
+- Delivery happens in a detached background process, so it never slows a
+  hook or the bar. A failed delivery is logged as a `sink.failed` event
+  naming the sink and the error (never the secret or the URL); failures are
+  not sent to any sink.
+
+In `config.json`, sinks look like this (`sink add` writes them):
+
+```json
+"sinks": {
+  "hermes": { "type": "command", "command": ["/home/you/bin/tell-hermes"], "events": ["needs_you", "done", "exited"] },
+  "ci-bot": { "type": "webhook", "url": "https://bot.example.com/speakeasy", "secretFile": "/home/you/.config/speakeasy/ci-bot.secret",
+              "default": true, "includeScreen": 20 }
+}
+```
+
+### Example: a shell script
+
+```bash
+cat > ~/bin/speakeasy-log <<'SH'
+#!/bin/sh
+# One event as JSON on stdin; append a line a person can read.
+jq -r '"\(.time) \(.event) \(.task.title): \(.task.detail)"' >> ~/speakeasy-events.txt
+SH
+chmod +x ~/bin/speakeasy-log
+speakeasy sink add mylog --command ~/bin/speakeasy-log --events needs_you,done,exited,stuck
+speakeasy new -a claude -t "Fix login" -p "…" -C ~/code/app --report-to mylog
+```
+
+### Example: a signed webhook
+
+```bash
+# A random secret, kept in a file only you can read.
+python3 -c 'import base64,os; print("whsec_" + base64.b64encode(os.urandom(24)).decode())' \
+  > ~/.config/speakeasy/bot.secret && chmod 600 ~/.config/speakeasy/bot.secret
+speakeasy sink add bot --webhook https://bot.example.com/speakeasy --secret-file ~/.config/speakeasy/bot.secret --default
+speakeasy sink test bot
+```
+
+The receiver checks the signature with any Standard Webhooks library, or by
+hand:
+
+```python
+import base64, hashlib, hmac, time
+
+def verify(secret, headers, body):            # body: the raw request bytes
+    key = base64.b64decode(secret.removeprefix("whsec_"))
+    msg_id, ts = headers["webhook-id"], headers["webhook-timestamp"]
+    if abs(time.time() - int(ts)) > 300:
+        return False                           # too old: a replay
+    mac = hmac.new(key, f"{msg_id}.{ts}.".encode() + body, hashlib.sha256).digest()
+    want = "v1," + base64.b64encode(mac).decode()
+    return any(hmac.compare_digest(want, sig) for sig in headers["webhook-signature"].split())
+```
+
+Use `webhook-id` to drop a delivery you have already handled (a retry
+after a timeout can arrive twice).
+
+### Without a sink
+
+An MCP client can poll instead: `create_task` returns a `cursor`; call
+`events` with `since` set to it, then to each answer's `cursor`. A script
+can `speakeasy events --follow --json --task <id>`.
+
 ## Command line
 
 Everything the panel does goes through `speakeasy`, so it also works on its
@@ -332,8 +474,10 @@ speakeasy clear                               # remove completed tasks you've ch
 speakeasy clear --include-unchecked           # ...and the ones you haven't looked at yet
 speakeasy agents                              # which agents are installed, which are hidden
 speakeasy agents --hide crush --show codex    # choose what the new-task picker offers
-speakeasy set notify off                      # also: default-cwd PATH, quiet-seconds N, terminal CMD, max-files N, max-lines N
+speakeasy set notify off                      # also: default-cwd PATH, quiet-seconds N, terminal CMD, max-files N, max-lines N, stuck-minutes N
 speakeasy limit login --max-files 30          # change-size limit (see Keeping tasks small)
+speakeasy events --follow                     # task events as they happen (see Hearing back from tasks)
+speakeasy sink add hermes --command ~/bin/tell-hermes   # also: sink ls, sink rm, sink test
 speakeasy models [agent] [--refresh]          # which models each offers
 speakeasy ui [new]                            # the panel, or a terminal without Omarchy
 speakeasy mcp                                 # MCP server on stdio, for other programs (below)
@@ -366,8 +510,9 @@ For Claude Code: `claude mcp add speakeasy -- ~/.local/bin/speakeasy mcp`.
 |---|---|
 | `list_agents` | Installed, visible agents with each model's label and effort levels |
 | `find_repo` | Where a repo is checked out, by GitHub URL, `owner/name` or name |
-| `create_task` | Start a task: `title`, `description`, `agent`, and optionally `model`, `effort`, `repo` or `cwd`, and `max_files` / `max_lines` (can only tighten your defaults) |
+| `create_task` | Start a task: `title`, `description`, `agent`, and optionally `model`, `effort`, `repo` or `cwd`, `max_files` / `max_lines` (can only tighten your defaults), and `report_to` (sink names). Returns an events `cursor` |
 | `list_tasks` | Tasks and their status, so a bot can avoid starting a duplicate |
+| `events` | Task events after a cursor (`since`), optionally for one `task`; returns the next `cursor` (see [Hearing back from tasks](#hearing-back-from-tasks)) |
 
 `find_repo` (and `create_task` with `repo`) looks at the git remotes of the
 checkouts in your default folder and `~/Projects`, one or two levels down,
@@ -421,6 +566,8 @@ Optional, in `~/.config/speakeasy/config.json`:
 | `agents` | Override a built-in agent (any field) or add your own |
 | `hiddenAgents` | Agent ids left out of the new-task picker (Settings changes this); MCP clients cannot use them either |
 | `maxFiles`, `maxLines` | Change-size limits for new tasks (0 = off, the default); see [Keeping tasks small](#keeping-tasks-small) |
+| `stuckMinutes` | Minutes a running task's status may stay the same before `task.stuck` is sent (default 20, 0 = off) |
+| `sinks` | Where task events go; see [Hearing back from tasks](#hearing-back-from-tasks) |
 | `repoRoots` | Folders `find_repo` searches for git checkouts. Default: `defaultCwd` and `~/Projects` |
 
 An agent entry takes `name`, `bin`, `models` (`""` is the agent's default),
@@ -456,7 +603,15 @@ lists the tmux keys that interrupt the agent's turn without quitting it
 ## Security and privacy
 
 - Nothing leaves your machine except what the agents themselves send. Speakeasy
-  makes no network requests of its own.
+  makes no network requests of its own, with one exception you set up
+  yourself: a webhook sink added with `speakeasy sink add --webhook` is sent
+  task events (title, folder, status line; see
+  [Hearing back from tasks](#hearing-back-from-tasks)). Command sinks get
+  the same events on stdin.
+- Webhook secrets are read from the environment variable or file you name
+  when an event is sent; they are not stored in the config, and `sink ls`,
+  the event log and error messages never show them, or a webhook URL's
+  password or query string.
 - Task records hold your prompts, so Speakeasy's folders are created `0700`
   and its files `0600`: other users on the machine cannot read them. Folders
   and files left by version 0.1 are tightened on the next run.
