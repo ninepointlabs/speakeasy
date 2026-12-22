@@ -14,7 +14,10 @@ showing the task instead of opening a second one.
 """
 
 import argparse
+import base64
 import glob
+import hashlib
+import hmac
 import re
 import datetime as dt
 import fcntl
@@ -56,12 +59,15 @@ ABOUT = {
 }
 LICENSE_PATH = os.path.join(os.path.dirname(os.path.dirname(SELF)), "LICENSE")
 PRIVACY = (
-    "Speakeasy has no account and no telemetry, and makes no network connections of its own. "
+    "Speakeasy has no account and no telemetry, and makes no network connections of its own: the one "
+    "exception is a webhook you add yourself (`speakeasy sink add --webhook`), which is sent task events. "
     "Your tasks (title, description, folder, agent, status), your last picker choices and cached model lists "
     "stay in ~/.local/state/speakeasy/ and your settings in ~/.config/speakeasy/config.json, readable only by you. "
     "Each task's terminal is a tmux session on this machine; Speakeasy keeps no log or transcript of it. It reads "
     "the screen only when you peek, and Claude Code's own transcript only for its last reply. In a git "
-    "repository it runs git locally (diff, ls-files) to measure a task's change for the change-size guard. Hook events are "
+    "repository it runs git locally (diff, ls-files) to measure a task's change for the change-size guard. Task events "
+    "(status changes, with the title and status line) are kept in events.jsonl there, and go to the programs and "
+    "webhooks you add as sinks, nowhere else. Hook events are "
     "logged (to hooks.log in the same folder) only if you set SPEAKEASY_DEBUG. Notifications go to your desktop's "
     "notification service, and `speakeasy mcp` talks only over stdin and stdout. "
     "The agents it starts (Claude Code, Codex, Gemini and the others) send your prompts and code to their own "
@@ -160,6 +166,12 @@ DEFAULT_CONFIG = {
     # past this many files / added+deleted lines. 0 = off.
     "maxFiles": 0,
     "maxLines": 0,
+    # A task whose status has not changed for this many minutes while it is
+    # running sends task.stuck (once). 0 = off.
+    "stuckMinutes": 20,
+    # Where task events go besides events.jsonl: {"name": {"type": "command"
+    # | "webhook", ...}}. Managed with `speakeasy sink`.
+    "sinks": {},
 }
 
 
@@ -447,10 +459,19 @@ def update_task(tid, when=None, **fields):
         task = load_task(tid)
         if task is None or (when is not None and not when(task)):
             return None
+        old = dict(task)
         task.update(fields)
         task["updatedAt"] = now()
+        if task.get("status") != old.get("status"):
+            task["statusSince"] = task["updatedAt"]
+            task.pop("stuckAt", None)
+        # Events are decided here, under the lock, from the state before and
+        # after: each state change is announced once, whoever made it.
+        events = transition_events(old, task)
         write_json(task_path(tid), task)
     bump_rev()
+    for kind, reason in events:
+        emit(task, kind, reason)
     return task
 
 
@@ -805,7 +826,7 @@ def cmd_new(a):
         if not isinstance(text, dict):
             die("--stdin-json expects a JSON object")
         a.title, a.prompt = str(text.get("title") or ""), str(text.get("prompt") or "")
-        for key, attr in (("maxFiles", "max_files"), ("maxLines", "max_lines")):
+        for key, attr in (("maxFiles", "max_files"), ("maxLines", "max_lines"), ("reportTo", "report_to")):
             if text.get(key) is not None:
                 setattr(a, attr, text[key])
     if not a.title and not a.prompt:
@@ -815,7 +836,8 @@ def cmd_new(a):
         prompt = sys.stdin.read()
     try:
         limits = resolve_limits(cfg, parse_limit(a.max_files, "--max-files"), parse_limit(a.max_lines, "--max-lines"))
-        task = start_task(cfg, a.agent, a.model, a.effort, a.title, prompt, a.cwd, a.extra, limits=limits)
+        task = start_task(cfg, a.agent, a.model, a.effort, a.title, prompt, a.cwd, a.extra, limits=limits,
+                          report_to=a.report_to)
     except TaskError as e:
         die(str(e))
     if a.json:
@@ -832,12 +854,14 @@ def task_label(task, agent=None):
                                   task.get("effort")) if x)
 
 
-def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, origin="", remember=True, limits=None):
+def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, origin="", remember=True, limits=None,
+               report_to=None):
     """Create a task and start its hidden terminal; returns the task record.
     `remember` saves agent, model, effort and folder as the picker's next
     defaults; tasks started by other programs (MCP) only add to recent folders.
     `limits` is the change-size guard ({"files", "lines"}); None means the
-    config defaults."""
+    config defaults. `report_to` names sinks that get this task's events
+    besides the default ones."""
     agent = agent_by_id(agent_id or "")
     if agent is None:
         raise TaskError(f"unknown agent {agent_id!r}; see `speakeasy agents`")
@@ -855,6 +879,7 @@ def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, ori
         raise TaskError(f"{agent['name']} {model or 'default'} does not take effort {effort!r} (allowed: {allowed})")
     prompt = (prompt or "").strip()
     title = (title or prompt.splitlines()[0][:60]).strip()
+    report_to = check_report_to(cfg, report_to)
 
     tid = secrets.token_hex(3)
     while os.path.exists(task_path(tid)):
@@ -863,8 +888,9 @@ def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, ori
         "id": tid, "title": title, "prompt": prompt, "agent": agent["id"], "agentName": agent["name"],
         "model": model, "effort": effort, "cwd": cwd, "args": extra or [], "status": "starting",
         "detail": "", "unseen": False, "createdAt": now(), "updatedAt": now(),
-        "exitCode": None, "sessionId": "",
+        "exitCode": None, "sessionId": "", "reportTo": report_to,
     }
+    task["statusSince"] = task["createdAt"]
     task["limits"] = limits if limits is not None else resolve_limits(cfg)
     # The baseline is recorded for every task in a repository, so `limit`
     # can still add a limit to a task started without one.
@@ -895,7 +921,9 @@ def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, ori
         raise TaskError("tmux failed to start the task: " + r.stderr.strip())
     set_labels(tid, title=title, agent=label)
     bump_rev()
-    return load_task(tid)
+    task = load_task(tid)
+    emit(task, "task.started", "created")
+    return task
 
 
 def interactive_new(a, cfg):
@@ -1016,6 +1044,15 @@ BLOCKING = [
 BLOCKING_MESSAGES = {msg for _, msg in BLOCKING}
 
 
+def blocking_reason(msg):
+    """The `reason` a task.needs_you event gives for a start-up screen."""
+    low = msg.lower()
+    for word, reason in (("trust", "trust"), ("sign in", "sign_in"), ("hooks", "review")):
+        if word in low:
+            return reason
+    return "question"
+
+
 def blocking_question(screen):
     low = screen.lower()
     for words, msg in BLOCKING:
@@ -1034,13 +1071,18 @@ def watch_quiet(tid, agent, stop):
     hooked = agent["report"] == "claude"
     quiet = float(config().get("quietSeconds") or 20)
     last, changed_at, announced = None, time.time(), False
+    ticks = 0
     while not stop.wait(2.0):
+        ticks += 1
+        if ticks % STUCK_CHECK_TICKS == 0:
+            check_stuck(tid)
         if not hooked:
             check_limits(tid)
         cur = capture(tid, 80)
         t = time.time()
         if cur != last:
             last, changed_at = cur, t
+            remember_pr_url(tid, cur)
             task = load_task(tid)
             if task and announced and (task.get("status") == "ready" and not hooked
                                        or task.get("status") == "needs-you" and task.get("detail", "") in BLOCKING_MESSAGES):
@@ -1056,7 +1098,7 @@ def watch_quiet(tid, agent, stop):
         ask = blocking_question(cur) if task.get("status") in ("starting", "running") else ""
         if ask or (hooked and task.get("status") == "starting"):
             msg = ask or "Waiting on a question before it starts."
-            task = update_task(tid, status="needs-you", unseen=True, detail=msg)
+            task = update_task(tid, status="needs-you", unseen=True, detail=msg, needsReason=blocking_reason(msg))
             notify(task, f"{task['title']} needs you", msg, urgency="critical")
         elif hooked:
             continue
@@ -1256,7 +1298,7 @@ def check_limits(tid, force=False, send_interrupt=True):
     # Under the task's lock, so two hooks racing trip it only once.
     task = update_task(tid, when=lambda t: not t.get("limitTripped") and t.get("limits") == limits,
                        status="needs-you", detail=detail, unseen=True, changed=size,
-                       limitTripped=True, limitHold=True)
+                       limitTripped=True, limitHold=True, needsReason="limit_tripped")
     if task is None:
         return None
     if send_interrupt:
@@ -1265,6 +1307,679 @@ def check_limits(tid, force=False, send_interrupt=True):
            f"{detail}. Raise it with `speakeasy limit {tid}`, then send \"continue\".", urgency="critical",
            generic="A Speakeasy task needs you")
     return task
+
+
+# ----------------------------------------------------------------- events --
+# Task events tell whoever is listening that a task changed state, so no one
+# has to poll `ls`. Every event goes to events.jsonl (`speakeasy events`, the
+# MCP `events` tool); sinks in the config get them too: a program run with
+# the event on stdin, or a webhook (optionally signed, Standard Webhooks).
+# A sink hears a task's events if it is marked "default" or the task named it
+# with --report-to. Delivery runs in a detached worker (`_deliver`), so a
+# hook or the bar never waits for a sink.
+
+EVENTS_PATH = os.path.join(STATE_DIR, "events.jsonl")
+EVENTS_LOCK = os.path.join(STATE_DIR, "events.lock")
+EVENTS_SEQ = os.path.join(STATE_DIR, "events.seq")
+EVENTS_MAX_BYTES = 4 << 20  # then events.jsonl becomes events.jsonl.1 (one old file is kept)
+EVENT_VERSION = 1
+EVENT_TYPES = ("task.started", "task.needs_you", "task.done", "task.exited", "task.stuck", "task.limit_tripped")
+DEFAULT_SINK_EVENTS = ["task.needs_you", "task.done", "task.exited", "task.stuck", "task.limit_tripped"]
+EVENT_TASK_KEYS = ("id", "title", "agent", "model", "cwd", "status", "detail", "pendingAsk", "exitCode",
+                   "createdAt", "updatedAt", "reportTo", "origin")
+STUCK_CHECK_TICKS = 15     # watch_quiet polls every 2 s: look for a stuck task every 30 s
+COMMAND_TIMEOUT = 10       # seconds a command sink may take
+WEBHOOK_TIMEOUT = 5        # seconds per webhook attempt
+WEBHOOK_BACKOFF = (1, 3, 9)  # seconds before each of the 3 retries
+SCREEN_MAX = 200
+SINK_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,39}$")
+ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
+# A pull or merge request URL on a task's screen (GitHub, Gitea/Forgejo, GitLab).
+PR_URL = re.compile(r"https?://[A-Za-z0-9.-]+(?::\d+)?/(?:[\w.-]+/)+(?:pull|pulls|merge_requests)/\d+")
+
+
+def transition_events(old, new):
+    """[(event, reason)] for a task that went from `old` to `new`. A state
+    is announced when it is entered, so a repeat of the same state (a second
+    Notification hook while already waiting) says nothing."""
+    out = []
+    status, was = new.get("status"), old.get("status")
+    if new.get("limitTripped") and not old.get("limitTripped"):
+        # One event, not two: a sink listening for needs_you hears it too.
+        out.append(("task.limit_tripped", "limit_tripped"))
+    elif status != was:
+        if status == "needs-you":
+            out.append(("task.needs_you", new.get("needsReason") or "attention"))
+        elif status == "ready":
+            out.append(("task.done", "turn_finished"))
+        elif status in FINISHED and was not in FINISHED:
+            out.append(("task.exited", status))
+    if new.get("stuckAt") and not old.get("stuckAt"):
+        out.append(("task.stuck", "no_status_change"))
+    return out
+
+
+def git_branch(root):
+    """The checked-out branch, read from .git/HEAD (worktrees too), without running git."""
+    gitdir = os.path.join(root, ".git")
+    try:
+        if os.path.isfile(gitdir):
+            with open(gitdir) as f:
+                line = f.readline().strip()
+            if not line.startswith("gitdir:"):
+                return ""
+            gitdir = os.path.join(root, line[7:].strip())
+        with open(os.path.join(gitdir, "HEAD")) as f:
+            head = f.readline().strip()
+    except OSError:
+        return ""
+    return head[16:] if head.startswith("ref: refs/heads/") else ""
+
+
+def event_git(task):
+    out = {}
+    if task.get("gitRoot"):
+        branch = git_branch(task["gitRoot"])
+        if branch:
+            out["branch"] = branch
+    m = PR_URL.findall(task.get("detail") or "")
+    pr = m[-1] if m else task.get("prUrl")
+    if pr:
+        out["pr_url"] = pr
+    return out
+
+
+def remember_pr_url(tid, screen):
+    """Keep the last pull request URL seen on the task's screen, for events."""
+    m = PR_URL.findall(screen or "")
+    if m:
+        update_task(tid, when=lambda t: t.get("prUrl") != m[-1], prUrl=m[-1])
+
+
+def task_summary(task):
+    out = {k: task.get(k) for k in EVENT_TASK_KEYS}
+    out["reportTo"] = list(task.get("reportTo") or [])
+    out["pendingAsk"] = task.get("pendingAsk") or ""
+    out["origin"] = task.get("origin") or ""
+    return out
+
+
+def append_event(ev):
+    """Number the event, write it to events.jsonl and return it. Never raises:
+    a full disk must not break a hook."""
+    try:
+        private_dir(STATE_DIR)
+        with private_open(EVENTS_LOCK) as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with open(EVENTS_SEQ) as f:
+                    seq = int(f.read().strip() or 0)
+            except (OSError, ValueError):
+                seq = last_logged_seq()
+            seq += 1
+            ev = {"v": EVENT_VERSION, "seq": seq, "id": "evt_" + secrets.token_hex(8), **ev}
+            with private_open(EVENTS_SEQ) as f:
+                f.write(f"{seq}\n")
+            try:
+                if os.path.getsize(EVENTS_PATH) > EVENTS_MAX_BYTES:
+                    os.replace(EVENTS_PATH, EVENTS_PATH + ".1")
+            except OSError:
+                pass
+            with private_open(EVENTS_PATH, "a") as f:
+                f.write(json.dumps(ev, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+    return ev
+
+
+def last_logged_seq():
+    for ev in reversed(read_events()):
+        if isinstance(ev.get("seq"), int):
+            return ev["seq"]
+    return 0
+
+
+def read_events():
+    """Every event still on disk, oldest first (the rotated file, then the current one)."""
+    out = []
+    for path in (EVENTS_PATH + ".1", EVENTS_PATH):
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.endswith("\n"):
+                        try:
+                            ev = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(ev, dict):
+                            out.append(ev)
+        except OSError:
+            continue
+    return out
+
+
+def emit(task, kind, reason=""):
+    """Log one event for a task and hand it to the sinks that want it."""
+    ev = {"event": kind, "time": now(), "reason": reason, "task": task_summary(task)}
+    git_info = event_git(task)
+    if git_info:
+        ev["git"] = git_info
+    ev = append_event(ev)
+    try:
+        cfg = config()
+        names = matching_sinks(cfg, ev)
+    except Exception:  # a broken sinks entry must not break a hook
+        names = []
+    if names:
+        dispatch(ev, names)
+    return ev
+
+
+def event_name(name):
+    name = str(name).strip()
+    if name in ("*", "all"):
+        return "*"
+    return name if name.startswith(("task.", "sink.")) else "task." + name
+
+
+def sink_events(sink):
+    listed = sink.get("events")
+    if isinstance(listed, str):
+        listed = listed.split(",")
+    names = [event_name(x) for x in listed or [] if str(x).strip()]
+    return names or list(DEFAULT_SINK_EVENTS)
+
+
+def sink_wants(sink, ev):
+    kind = ev.get("event")
+    wanted = sink_events(sink)
+    if "*" not in wanted and kind not in wanted and not (kind == "task.limit_tripped" and "task.needs_you" in wanted):
+        return False
+    only = sink.get("agents")
+    if isinstance(only, str):
+        only = only.split(",")
+    return not only or (ev.get("task") or {}).get("agent") in [str(x).strip() for x in only]
+
+
+def configured_sinks(cfg):
+    sinks = cfg.get("sinks")
+    return {k: v for k, v in sinks.items() if isinstance(v, dict)} if isinstance(sinks, dict) else {}
+
+
+def matching_sinks(cfg, ev):
+    if not str(ev.get("event", "")).startswith("task."):
+        return []  # delivery failures stay in the log: a failing sink must not feed itself
+    asked = (ev.get("task") or {}).get("reportTo") or []
+    return [name for name, s in configured_sinks(cfg).items()
+            if (s.get("default") or name in asked) and sink_wants(s, ev)]
+
+
+def check_report_to(cfg, names):
+    """--report-to as a clean list of configured sink names; TaskError otherwise."""
+    if names is None or names == "":
+        return []
+    if isinstance(names, str):
+        names = names.split(",")
+    if not isinstance(names, list):
+        raise TaskError("report-to takes sink names")
+    out = []
+    known = configured_sinks(cfg)
+    for n in names:
+        n = str(n).strip()
+        if not n:
+            continue
+        if n not in known:
+            raise TaskError(f"no sink named {n!r}; add one with `speakeasy sink add` (see `speakeasy sink ls`)")
+        if n not in out:
+            out.append(n)
+    return out
+
+
+def dispatch(ev, names):
+    """Start the delivery worker for an event and return at once. The event
+    goes on its stdin: arguments are readable by every user."""
+    try:
+        proc = subprocess.Popen([sys.executable, SELF, "_deliver"], stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True, text=True)
+        proc.stdin.write(json.dumps({"event": ev, "sinks": names}))
+        proc.stdin.close()
+    except OSError as e:
+        for name in names:
+            log_failure(name, ev, f"could not start delivery ({type(e).__name__})")
+
+
+def log_failure(name, ev, error, attempts=1):
+    append_event({"event": "sink.failed", "time": now(), "sink": name, "for": ev.get("id", ""),
+                  "forEvent": ev.get("event", ""), "task": {"id": (ev.get("task") or {}).get("id", "")},
+                  "attempts": attempts, "error": error})
+
+
+def screen_tail(tid, n):
+    if not TASK_ID.match(str(tid or "")):
+        return ""
+    lines = [ln.rstrip() for ln in capture(tid, max(200, n * 4)).splitlines()]
+    return "\n".join([ln for ln in lines if ln.strip()][-n:])
+
+
+def secret_key(sink):
+    """The webhook signing key, from secretEnv or secretFile; (key, "") or
+    (None, why). The secret itself never goes into the message."""
+    if sink.get("secretEnv"):
+        raw = os.environ.get(str(sink["secretEnv"]), "")
+        where = f"environment variable {sink['secretEnv']}"
+    elif sink.get("secretFile"):
+        where = f"file {sink['secretFile']}"
+        try:
+            with open(os.path.expanduser(str(sink["secretFile"]))) as f:
+                raw = f.read()
+        except OSError:
+            return None, f"cannot read the secret {where}"
+    else:
+        return b"", ""
+    raw = raw.strip()
+    if not raw:
+        return None, f"the secret {where} is empty or unset"
+    try:
+        key = base64.b64decode(raw[6:] if raw.startswith("whsec_") else raw, validate=True)
+    except ValueError:
+        return None, f"the secret in {where} is not whsec_<base64>"
+    return (key, "") if key else (None, f"the secret {where} is empty")
+
+
+def webhook_signature(key, msg_id, timestamp, body):
+    """Standard Webhooks: v1,<base64 HMAC-SHA256 of "id.timestamp.body">."""
+    if isinstance(body, str):
+        body = body.encode()
+    mac = hmac.new(key, f"{msg_id}.{timestamp}.".encode() + body, hashlib.sha256).digest()
+    return "v1," + base64.b64encode(mac).decode()
+
+
+def scrub(text, sink):
+    """Keep the URL (which may hold a token) out of a logged error."""
+    text = str(text)
+    if sink.get("url"):
+        text = text.replace(str(sink["url"]), "<url>")
+    return text[:200]
+
+
+def deliver_command(name, sink, body, ev):
+    argv = sink.get("command")
+    if isinstance(argv, str) or not argv or not all(isinstance(x, str) for x in argv):
+        return "command must be a list of strings"
+    timeout = float(sink.get("timeout") or COMMAND_TIMEOUT)
+    env = dict(os.environ, SPEAKEASY_EVENT=ev.get("event", ""), SPEAKEASY_SINK=name,
+               SPEAKEASY_TASK=str((ev.get("task") or {}).get("id", "")))
+    try:
+        proc = subprocess.Popen([os.path.expanduser(argv[0])] + argv[1:], stdin=subprocess.PIPE,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd=HOME, env=env,
+                                start_new_session=True)
+    except OSError as e:
+        return f"could not run the command ({type(e).__name__})"
+    try:
+        proc.communicate(body.encode(), timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.wait()
+        return f"timed out after {timeout:g}s"
+    except OSError:
+        pass  # it closed stdin early; its exit status says how it went
+    return "" if proc.returncode == 0 else f"exited with status {proc.returncode}"
+
+
+def deliver_webhook(name, sink, body, ev, sleep=time.sleep):
+    """POST with up to 3 retries; "" on success, else the last error."""
+    import urllib.error
+    import urllib.request
+
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        # A signed event goes where it was configured to, nowhere else.
+        def redirect_request(self, *args, **kw):
+            return None
+
+    url = str(sink.get("url") or "")
+    if not re.match(r"^https?://", url):
+        return "url must start with http:// or https://"
+    key, err = secret_key(sink)
+    if key is None:
+        return err
+    opener = urllib.request.build_opener(NoRedirect)
+    data = body.encode()
+    error, attempts = "", 0
+    for attempt in range(1 + len(WEBHOOK_BACKOFF)):
+        attempts = attempt + 1
+        headers = {"Content-Type": "application/json", "User-Agent": f"speakeasy/{VERSION}"}
+        if key:
+            ts = str(int(time.time()))
+            headers.update({"webhook-id": ev["id"], "webhook-timestamp": ts,
+                            "webhook-signature": webhook_signature(key, ev["id"], ts, data)})
+        req = urllib.request.Request(url, data=data, headers=headers, method="POST")
+        try:
+            with opener.open(req, timeout=float(sink.get("timeout") or WEBHOOK_TIMEOUT)) as r:
+                if 200 <= r.status < 300:
+                    return ""
+                error = f"HTTP {r.status}"
+        except urllib.error.HTTPError as e:
+            error = f"HTTP {e.code}"
+            e.close()
+            if 300 <= e.code < 500 and e.code not in (408, 429):
+                break  # the receiver refused it; sending again won't help
+        except urllib.error.URLError as e:
+            error = scrub(getattr(e.reason, "strerror", None) or e.reason, sink)
+        except (OSError, ValueError) as e:
+            error = scrub(type(e).__name__, sink)
+        if attempt < len(WEBHOOK_BACKOFF):
+            sleep(WEBHOOK_BACKOFF[attempt])
+    return f"{error} after {attempts} attempt{'s' if attempts != 1 else ''}"
+
+
+def deliver(name, sink, ev):
+    """Send one event to one sink now; "" on success, else why not."""
+    body_ev = dict(ev)
+    n = sink.get("includeScreen") or 0
+    if isinstance(n, int) and not isinstance(n, bool) and n > 0:
+        body_ev["screen_tail"] = screen_tail((ev.get("task") or {}).get("id"), min(n, SCREEN_MAX))
+    body = json.dumps(body_ev, ensure_ascii=False)
+    kind = sink.get("type")
+    if kind == "command":
+        return deliver_command(name, sink, body, ev)
+    if kind == "webhook":
+        return deliver_webhook(name, sink, body, ev)
+    return f"unknown sink type {kind!r}"
+
+
+def cmd_deliver_worker(a):
+    try:
+        msg = json.loads(sys.stdin.read() or "{}")
+    except ValueError:
+        return
+    ev, names = msg.get("event") or {}, msg.get("sinks") or []
+    sinks = configured_sinks(config())
+
+    def one(name):
+        sink = sinks.get(name)
+        if sink is None:
+            return
+        try:
+            err = deliver(name, sink, ev)
+        except Exception as e:  # report, never crash silently
+            err = f"delivery failed ({type(e).__name__})"
+        if err:
+            attempts = int(m.group(1)) if (m := re.search(r"after (\d+) attempt", err)) else 1
+            log_failure(name, ev, scrub(err, sink), attempts)
+
+    threads = [threading.Thread(target=one, args=(n,)) for n in names]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+
+def check_stuck(tid):
+    """Mark a running task stuck once its status has not changed for
+    `stuckMinutes`; update_task then sends task.stuck, once per status."""
+    try:
+        minutes = float(config().get("stuckMinutes", DEFAULT_CONFIG["stuckMinutes"]) or 0)
+    except (TypeError, ValueError):
+        return None
+    task = load_task(tid)
+    if minutes <= 0 or not task or task.get("status") not in ("starting", "running") or task.get("stuckAt"):
+        return None
+    try:
+        since = dt.datetime.fromisoformat(task.get("statusSince") or task["createdAt"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if time.time() - since < minutes * 60:
+        return None
+    status = task["status"]
+    return update_task(tid, when=lambda t: t.get("status") == status and not t.get("stuckAt"), stuckAt=now())
+
+
+def parse_since(text):
+    """--since: a seq number, an event id, or an RFC 3339 time."""
+    text = (text or "").strip()
+    if not text:
+        return lambda ev: True
+    if text.isdigit():
+        n = int(text)
+        return lambda ev: isinstance(ev.get("seq"), int) and ev["seq"] > n
+    if text.startswith("evt_"):
+        seen = {"hit": False}
+
+        def after(ev):
+            if seen["hit"]:
+                return True
+            seen["hit"] = ev.get("id") == text
+            return False
+        return after
+    try:
+        when = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise TaskError(f"--since takes an event number, an evt_ id or a time like 2026-12-22T10:00:00Z, not {text!r}")
+    if when.tzinfo is None:
+        when = when.astimezone()
+    return lambda ev: event_time(ev) > when
+
+
+def event_time(ev):
+    try:
+        return dt.datetime.fromisoformat(str(ev.get("time", "")).replace("Z", "+00:00"))
+    except ValueError:
+        return dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+
+
+def event_line(ev):
+    task = ev.get("task") or {}
+    when = str(ev.get("time", ""))[:19].replace("T", " ")
+    if ev.get("event") == "sink.failed":
+        return f"{ev.get('seq', ''):>5} {when}  sink.failed        {task.get('id', ''):<6} sink {ev.get('sink')}: {ev.get('error')}"
+    text = task.get("title", "")
+    if task.get("detail"):
+        text += " — " + first_line(task["detail"], 80)
+    return f"{ev.get('seq', ''):>5} {when}  {ev.get('event', ''):<18} {task.get('id', ''):<6} {text}"
+
+
+def cmd_events(a):
+    try:
+        keep = parse_since(a.since)
+    except TaskError as e:
+        die(str(e))
+    events = [ev for ev in read_events() if keep(ev)]
+    if a.task:
+        tid = resolve(a.task)["id"]
+        events = [ev for ev in events if (ev.get("task") or {}).get("id") == tid]
+    if not a.since:
+        events = events[-a.lines:]
+
+    def show(ev):
+        print(json.dumps(ev, ensure_ascii=False) if a.json else event_line(ev), flush=True)
+
+    for ev in events:
+        show(ev)
+    if not a.follow:
+        if not events and not a.json:
+            print("No events yet." if not a.since else "No events since then.", file=sys.stderr)
+        return
+    # Follow from where the log is now; a rotation starts the new file from 0.
+    try:
+        pos, ino = os.path.getsize(EVENTS_PATH), os.stat(EVENTS_PATH).st_ino
+    except OSError:
+        pos, ino = 0, None
+    buf = ""
+    try:
+        while True:
+            time.sleep(0.5)
+            try:
+                st = os.stat(EVENTS_PATH)
+            except OSError:
+                continue
+            if st.st_ino != ino or st.st_size < pos:
+                pos, ino, buf = 0, st.st_ino, ""
+            if st.st_size == pos:
+                continue
+            with open(EVENTS_PATH, encoding="utf-8", errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            buf += chunk
+            *lines, buf = buf.split("\n")
+            for line in lines:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(ev, dict) and (not a.task or (ev.get("task") or {}).get("id") == tid):
+                    show(ev)
+    except KeyboardInterrupt:
+        pass
+
+
+def redact_url(url):
+    """scheme://host/path for showing a webhook: no user:password@, no query."""
+    m = re.match(r"^([a-z][a-z0-9+.-]*://)(?:[^/@]*@)?([^/?#]*)([^?#]*)", str(url), re.I)
+    if not m:
+        return "<invalid url>"
+    return m.group(1) + m.group(2) + m.group(3) + ("?…" if re.search(r"[?#]", str(url)) else "")
+
+
+def sink_view(name, s):
+    """What `sink ls` shows: never a secret, never a URL's credentials or query."""
+    out = {"name": name, "type": s.get("type", ""), "events": [short_event(e) for e in sink_events(s)],
+           "default": bool(s.get("default")), "agents": s.get("agents") or [],
+           "includeScreen": s.get("includeScreen") or 0}
+    if s.get("type") == "command":
+        argv = s.get("command") or []
+        out["command"] = shlex.join(argv) if isinstance(argv, list) else str(argv)
+    elif s.get("type") == "webhook":
+        out["url"] = redact_url(s.get("url", ""))
+        out["signing"] = f"secret from ${s['secretEnv']}" if s.get("secretEnv") else \
+            f"secret from {s['secretFile']}" if s.get("secretFile") else "unsigned"
+    return out
+
+
+def short_event(name):
+    """'task.done' -> 'done', '*' -> 'all': how sink filters are written and shown."""
+    return "all" if name == "*" else name[5:] if name.startswith("task.") else name
+
+
+def parse_event_filter(text):
+    names = [event_name(x) for x in (text or "").split(",") if x.strip()]
+    for n in names:
+        if n != "*" and n not in EVENT_TYPES:
+            raise TaskError(f"unknown event {n!r}; events are: "
+                            + ", ".join(e[5:] for e in EVENT_TYPES) + " (or all)")
+    return names
+
+
+def cmd_sink(a):
+    cfg = config()
+    sinks = configured_sinks(cfg)
+    if a.sink_cmd == "ls":
+        views = [sink_view(n, s) for n, s in sinks.items()]
+        if a.json:
+            print(json.dumps(views))
+            return
+        if not views:
+            print("No sinks. Add one with `speakeasy sink add NAME --command PROG` or `--webhook URL`.")
+            return
+        for v in views:
+            target = v.get("command") or v.get("url", "")
+            extra = [", ".join(v["events"])]
+            if v["default"]:
+                extra.append("default")
+            if v["agents"]:
+                extra.append("agents: " + ", ".join(v["agents"]))
+            if v["includeScreen"]:
+                extra.append(f"screen: {v['includeScreen']} lines")
+            if v.get("signing"):
+                extra.append(v["signing"])
+            print(f"{v['name']:<16} {v['type']:<8} {target}\n{'':<25} {' · '.join(extra)}")
+        return
+    if a.sink_cmd == "rm":
+        if a.name not in sinks:
+            die(f"no sink named {a.name!r}")
+        all_sinks = dict(cfg.get("sinks") or {})
+        all_sinks.pop(a.name, None)
+        update_config(sinks=all_sinks)
+        print(f"removed sink {a.name}")
+        return
+    if a.sink_cmd == "test":
+        if a.name not in sinks:
+            die(f"no sink named {a.name!r}")
+        ev = append_event({"event": "sink.test", "time": now(), "reason": "test", "sink": a.name,
+                           "task": {"id": "000000", "title": "Speakeasy test event", "agent": "", "model": "",
+                                    "cwd": HOME, "status": "ready", "detail": "This is a test.", "pendingAsk": "",
+                                    "exitCode": None, "createdAt": now(), "updatedAt": now(), "reportTo": [a.name],
+                                    "origin": "speakeasy sink test"}})
+        err = deliver(a.name, sinks[a.name], ev)
+        if err:
+            log_failure(a.name, ev, scrub(err, sinks[a.name]))
+            die(f"sink {a.name}: {scrub(err, sinks[a.name])}")
+        print(f"sink {a.name}: delivered test event {ev['id']}")
+        return
+    # add
+    if not SINK_NAME.match(a.name):
+        die("a sink name is letters, digits, '.', '_' or '-' (up to 40)")
+    if a.name in sinks and not a.replace:
+        die(f"there is already a sink named {a.name!r}; use --replace to change it")
+    if bool(a.command) == bool(a.webhook):
+        die("give one of --command PROG or --webhook URL")
+    try:
+        sink = {"type": "command" if a.command else "webhook",
+                "events": [short_event(e) for e in parse_event_filter(a.events)]
+                or [short_event(e) for e in DEFAULT_SINK_EVENTS]}
+    except TaskError as e:
+        die(str(e))
+    if a.command:
+        try:
+            argv = shlex.split(a.command)
+        except ValueError as e:
+            die(f"--command: {e}")
+        if not argv:
+            die("--command is empty")
+        if not shutil.which(os.path.expanduser(argv[0])):
+            print(f"speakeasy: warning: {argv[0]} is not an executable on PATH (yet)", file=sys.stderr)
+        sink["command"] = argv
+    else:
+        if not re.match(r"^https?://[^/\s]+", a.webhook):
+            die("--webhook takes an http:// or https:// URL")
+        sink["url"] = a.webhook
+        if a.webhook.startswith("http://") and not re.match(r"^http://(localhost|127\.|\[::1\])", a.webhook):
+            print("speakeasy: warning: http:// sends events unencrypted; prefer https://", file=sys.stderr)
+        if a.secret_env and a.secret_file:
+            die("give --secret-env or --secret-file, not both")
+        if a.secret_env:
+            if not ENV_NAME.match(a.secret_env) or a.secret_env.startswith("whsec_"):
+                die("--secret-env takes an environment variable NAME (the secret itself is never stored)")
+            sink["secretEnv"] = a.secret_env
+        if a.secret_file:
+            path = os.path.abspath(os.path.expanduser(a.secret_file))
+            if not os.path.isfile(path):
+                print(f"speakeasy: warning: {path} does not exist (yet)", file=sys.stderr)
+            elif os.stat(path).st_mode & 0o077:
+                print(f"speakeasy: warning: {path} is readable by other users; chmod 600 it", file=sys.stderr)
+            sink["secretFile"] = path
+    if (a.secret_env or a.secret_file) and a.command:
+        die("--secret-env and --secret-file are for webhooks")
+    if a.agents:
+        sink["agents"] = [x.strip() for x in a.agents.split(",") if x.strip()]
+    if a.include_screen:
+        if a.include_screen < 0:
+            die("--include-screen takes a number of lines")
+        sink["includeScreen"] = min(a.include_screen, SCREEN_MAX)
+    if a.default:
+        sink["default"] = True
+    all_sinks = dict(cfg.get("sinks") or {}) if isinstance(cfg.get("sinks"), dict) else {}
+    all_sinks[a.name] = sink
+    update_config(sinks=all_sinks)
+    v = sink_view(a.name, sink)
+    print(f"sink {a.name}: {v['type']} {v.get('command') or v.get('url')} ({', '.join(v['events'])}"
+          + (", default" if a.default else "") + ")")
+    if not a.default:
+        print(f"  it hears tasks started with --report-to {a.name}; add --default to hear every task")
 
 
 # ------------------------------------------------------------------ hooks --
@@ -1321,7 +2036,9 @@ def cmd_hook(a):
             return  # already announced by Stop
         if kind in ("auth_success",):
             return
-        task = update_task(a.id, status="needs-you", detail=msg, unseen=True)
+        reason = {"permission_prompt": "permission", "idle_prompt": "idle",
+                  "elicitation_dialog": "question"}.get(kind, "attention")
+        task = update_task(a.id, status="needs-you", detail=msg, unseen=True, needsReason=reason)
         notify(task, f"{task['title']} needs you", msg, urgency="critical")
     elif ev == "Stop":
         summary = first_line(payload.get("last_assistant_message") or "") or \
@@ -1568,6 +2285,7 @@ SETTINGS = {
     "terminal": ("terminal", lambda v: v),
     "max-files": ("maxFiles", lambda v: parse_limit(v, "max-files") or 0),
     "max-lines": ("maxLines", lambda v: parse_limit(v, "max-lines") or 0),
+    "stuck-minutes": ("stuckMinutes", lambda v: parse_limit(v, "stuck-minutes") or 0),
 }
 
 
@@ -1931,7 +2649,11 @@ MCP_TOOLS = [
          "repo": {"type": "string", "description": "Repository to work in: GitHub URL, 'owner/name' or name. Must be checked out locally (see find_repo)."},
          "cwd": {"type": "string", "description": "Folder to work in (absolute or ~/...). Takes precedence over repo."},
          "max_files": {"type": "integer", "minimum": 1, "description": "Stop the agent and ask the user once the task has changed more than this many files in its git repository. Can only tighten the user's own default."},
-         "max_lines": {"type": "integer", "minimum": 1, "description": "Same, for lines added + deleted."}},
+         "max_lines": {"type": "integer", "minimum": 1, "description": "Same, for lines added + deleted."},
+         "report_to": {"type": "array", "items": {"type": "string"},
+                       "description": "Names of the user's event sinks (see `speakeasy sink ls`) that should hear "
+                                      "this task's events (needs you, done, exited, stuck), besides the default "
+                                      "ones. Without a sink, poll the `events` tool instead."}},
          "required": ["title", "description", "agent"], "additionalProperties": False},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False}},
     {"name": "list_tasks",
@@ -1940,6 +2662,17 @@ MCP_TOOLS = [
                     "(origin). Use it to avoid starting a duplicate.",
      "inputSchema": {"type": "object", "properties": {
          "active_only": {"type": "boolean", "description": "Only tasks whose terminal is still running."}},
+         "additionalProperties": False},
+     "annotations": {"readOnlyHint": True}},
+    {"name": "events",
+     "description": "Task events after a cursor, oldest first: task.started, task.needs_you, task.done, "
+                    "task.exited, task.stuck, task.limit_tripped (and sink.failed). Call with since=0 (or "
+                    "omit it) the first time and then pass back the returned `cursor`, so you only see "
+                    "what is new. Cheaper than list_tasks for waiting on a task.",
+     "inputSchema": {"type": "object", "properties": {
+         "since": {"type": "integer", "minimum": 0, "description": "Return events after this cursor (an event's seq)."},
+         "task": {"type": "string", "description": "Only this task's events (its id)."},
+         "limit": {"type": "integer", "minimum": 1, "maximum": 500, "description": "At most this many (default 100)."}},
          "additionalProperties": False},
      "annotations": {"readOnlyHint": True}},
 ]
@@ -1993,9 +2726,10 @@ def mcp_create_task(args, client):
         if n:
             limits[key] = min(n, limits[key]) if limits[key] else n
     task = start_task(cfg, aid, model, str(args.get("effort") or ""), title, prompt, cwd,
-                      origin=client or "mcp", remember=False, limits=limits)
+                      origin=client or "mcp", remember=False, limits=limits, report_to=args.get("report_to"))
     return {"id": task["id"], "title": task["title"], "status": task["status"], "cwd": task["cwd"],
-            "agent": task_label(task, agent)}
+            "agent": task_label(task, agent), "reportTo": task.get("reportTo") or [],
+            "cursor": last_logged_seq()}
 
 
 def mcp_list_tasks(args, client):
@@ -2003,12 +2737,28 @@ def mcp_list_tasks(args, client):
     if args.get("active_only"):
         tasks = [t for t in tasks if t.get("status") in LIVE]
     keys = ("id", "title", "status", "detail", "agent", "model", "effort", "cwd", "origin", "limits",
-            "createdAt", "updatedAt")
+            "reportTo", "createdAt", "updatedAt")
     return {"tasks": [{k: t.get(k, "") for k in keys} for t in tasks]}
 
 
+def mcp_events(args, client):
+    since = args.get("since") or 0
+    if isinstance(since, bool) or not isinstance(since, int) or since < 0:
+        raise TaskError("since must be a whole number (a cursor from an earlier call)")
+    limit = args.get("limit") or 100
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 500:
+        raise TaskError("limit must be between 1 and 500")
+    tid = str(args.get("task") or "")
+    events = [ev for ev in read_events() if isinstance(ev.get("seq"), int) and ev["seq"] > since
+              and (not tid or (ev.get("task") or {}).get("id") == tid)]
+    more = len(events) > limit
+    events = events[:limit]
+    cursor = events[-1]["seq"] if events else max(since, last_logged_seq() if not tid else since)
+    return {"events": events, "cursor": cursor, "more": more}
+
+
 MCP_HANDLERS = {"list_agents": mcp_list_agents, "find_repo": mcp_find_repo,
-                "create_task": mcp_create_task, "list_tasks": mcp_list_tasks}
+                "create_task": mcp_create_task, "list_tasks": mcp_list_tasks, "events": mcp_events}
 
 
 def mcp_handle(msg, state):
@@ -2030,7 +2780,8 @@ def mcp_handle(msg, state):
                    "capabilities": {"tools": {}},
                    "serverInfo": {"name": "speakeasy", "version": VERSION},
                    "instructions": "Start coding-agent tasks the user watches in Speakeasy. Call list_agents "
-                                   "first, check list_tasks to avoid duplicates, then create_task."})
+                                   "first, check list_tasks to avoid duplicates, then create_task. To hear "
+                                   "how it goes, poll `events` with the cursor create_task returns."})
     if method == "ping":
         return ok({})
     if method == "tools/list":
@@ -2130,9 +2881,11 @@ def main(argv=None):
                         "default: `set max-files`)")
     s.add_argument("--max-lines", metavar="N", default=None,
                    help="stop the task once more than N lines are added + deleted (0 = off; default: `set max-lines`)")
+    s.add_argument("--report-to", metavar="SINK[,SINK]", default=None,
+                   help="also send this task's events to these sinks (see `speakeasy sink`)")
     s.add_argument("--stdin-json", action="store_true",
                    help='read {"title": ..., "prompt": ...} as one line of JSON on stdin '
-                        '(also "maxFiles" and "maxLines")')
+                        '(also "maxFiles", "maxLines" and "reportTo")')
     s.add_argument("--json", action="store_true")
     s.add_argument("extra", nargs="*", help="extra agent arguments, after --")
     s.set_defaults(fn=cmd_new)
@@ -2172,6 +2925,43 @@ def main(argv=None):
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_limit)
 
+    s = sub.add_parser("events", help="task events: what changed, as it happens (--follow, --json, --since)",
+                       description="Print task events from ~/.local/state/speakeasy/events.jsonl, oldest first. "
+                                   "Without --since, the last -n of them.")
+    s.add_argument("--since", metavar="SEQ|ID|TIME", default="",
+                   help="only events after this one: its number, its evt_ id, or an RFC 3339 time")
+    s.add_argument("-f", "--follow", action="store_true", help="keep printing new events as they arrive")
+    s.add_argument("--task", metavar="TASK", default="", help="only this task's events")
+    s.add_argument("-n", "--lines", type=int, default=20, help="how many recent events without --since (default 20)")
+    s.add_argument("--json", action="store_true", help="one JSON object per line")
+    s.set_defaults(fn=cmd_events)
+
+    s = sub.add_parser("sink", help="where task events go: sink add|ls|rm|test",
+                       description="A sink receives task events: a program (the event JSON on stdin) or a webhook "
+                                   "(POSTed, optionally signed the Standard Webhooks way).")
+    ss = s.add_subparsers(dest="sink_cmd", required=True, metavar="ACTION")
+    t = ss.add_parser("add", help="add a sink")
+    t.add_argument("name")
+    t.add_argument("--command", metavar="'PROG [ARG...]'", default="",
+                   help="run this program for each event, the event JSON on stdin (split like a shell would, never run by one)")
+    t.add_argument("--webhook", metavar="URL", default="", help="POST each event to this URL")
+    t.add_argument("--secret-env", metavar="VAR", default="", help="sign webhooks with the whsec_ secret in this environment variable")
+    t.add_argument("--secret-file", metavar="PATH", default="", help="sign webhooks with the whsec_ secret in this file")
+    t.add_argument("--events", metavar="LIST", default="",
+                   help="comma-separated: started, needs_you, done, exited, stuck, limit_tripped, or all "
+                        "(default: all but started)")
+    t.add_argument("--agents", metavar="LIST", default="", help="only tasks of these agents (comma-separated ids)")
+    t.add_argument("--include-screen", metavar="N", type=int, default=0, help="add the last N lines of the task's screen")
+    t.add_argument("--default", action="store_true", help="hear every task, not only those started with --report-to")
+    t.add_argument("--replace", action="store_true", help="replace a sink of the same name")
+    t = ss.add_parser("ls", help="list sinks (secrets are never shown)")
+    t.add_argument("--json", action="store_true")
+    t = ss.add_parser("rm", help="remove a sink")
+    t.add_argument("name")
+    t = ss.add_parser("test", help="send a test event to a sink now and say how it went")
+    t.add_argument("name")
+    s.set_defaults(fn=cmd_sink)
+
     s = sub.add_parser("rename", help="rename a task")
     s.add_argument("ref")
     s.add_argument("title", nargs="+", help="new title, or - to read it from stdin")
@@ -2201,7 +2991,7 @@ def main(argv=None):
     s.set_defaults(fn=cmd_agents)
 
     s = sub.add_parser("set", help="change a setting: notify on|off, default-cwd PATH, quiet-seconds N, terminal CMD, "
-                                    "max-files N, max-lines N (0 = off)")
+                                    "max-files N, max-lines N, stuck-minutes N (0 = off)")
     s.add_argument("key", choices=sorted(SETTINGS))
     s.add_argument("value")
     s.set_defaults(fn=cmd_set)
@@ -2239,6 +3029,9 @@ def main(argv=None):
     s = sub.add_parser("_notify")
     s.add_argument("id")
     s.set_defaults(fn=cmd_notify_worker)
+
+    s = sub.add_parser("_deliver")
+    s.set_defaults(fn=cmd_deliver_worker)
 
     a = p.parse_args(argv)
     secure_existing_state()
