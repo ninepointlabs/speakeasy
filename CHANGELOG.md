@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.4.0
+
+- Change-size guard. `speakeasy new --max-files N --max-lines N` (also
+  `maxFiles` / `maxLines` in `--stdin-json`, and `max_files` / `max_lines` in
+  the MCP `create_task` tool) stops a task whose change grows past the limit:
+  the agent is interrupted (Escape), the task is marked *needs you* with
+  `Stopped: 22 files / 610 lines changed (limit 15 / 400)`, and you get a
+  notification. It trips once.
+- The change is measured in the git repository around the task's folder,
+  from the commit it started on to the working tree, untracked files
+  included, so commits made during the task count too. Outside git the
+  guard is off and the task says so.
+- `speakeasy set max-files N` / `max-lines N` set defaults for new tasks
+  (0 = off, the default). A per-task `--max-files 0` turns one off.
+- `speakeasy limit <task>` shows the limits and the change so far;
+  `--max-files`, `--max-lines` or `--off` change them and re-arm the guard.
+  Then `speakeasy send <task> continue`.
+- MCP clients can only tighten your default limits. `list_tasks` and
+  `ls --json` include each task's `limits`.
+- Agents take an `interruptKeys` setting (tmux key names, default Escape).
+
 ## 0.3.3
 
 - Claude Code tasks report their status even when your own Claude settings

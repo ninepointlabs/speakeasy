@@ -30,7 +30,7 @@ import threading
 import textwrap
 import time
 
-VERSION = "0.3.3"
+VERSION = "0.4.0"
 SOCKET = "speakeasy"
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local/state"), "speakeasy")
@@ -60,7 +60,8 @@ PRIVACY = (
     "Your tasks (title, description, folder, agent, status), your last picker choices and cached model lists "
     "stay in ~/.local/state/speakeasy/ and your settings in ~/.config/speakeasy/config.json, readable only by you. "
     "Each task's terminal is a tmux session on this machine; Speakeasy keeps no log or transcript of it. It reads "
-    "the screen only when you peek, and Claude Code's own transcript only for its last reply. Hook events are "
+    "the screen only when you peek, and Claude Code's own transcript only for its last reply. In a git "
+    "repository it runs git locally (diff, ls-files) to measure a task's change for the change-size guard. Hook events are "
     "logged (to hooks.log in the same folder) only if you set SPEAKEASY_DEBUG. Notifications go to your desktop's "
     "notification service, and `speakeasy mcp` talks only over stdin and stdout. "
     "The agents it starts (Claude Code, Codex, Gemini and the others) send your prompts and code to their own "
@@ -155,6 +156,10 @@ DEFAULT_CONFIG = {
     "agents": {},
     # Agent ids left out of the new-task picker (Settings, or `speakeasy agents --hide`).
     "hiddenAgents": [],
+    # Change-size guard defaults for new tasks: stop a task whose change grows
+    # past this many files / added+deleted lines. 0 = off.
+    "maxFiles": 0,
+    "maxLines": 0,
 }
 
 
@@ -268,6 +273,10 @@ def agents(cfg=None):
         a["modelLabels"] = dict(a.get("modelLabels") or {})
         a.setdefault("efforts", [])
         a.setdefault("modelEfforts", {})
+        # tmux key names that interrupt the agent's current turn without
+        # quitting it (the change-size guard sends them). Escape does this in
+        # every built-in agent; Ctrl-C would quit several of them at a prompt.
+        a.setdefault("interruptKeys", ["Escape"])
         if a.get("modelsFile") and a["installed"]:
             read_models_file(a)
         if a.get("modelsCommand") and a["installed"]:
@@ -428,13 +437,15 @@ def load_task(tid):
     return load_json(task_path(tid), None)
 
 
-def update_task(tid, **fields):
-    """Read-modify-write a task under an exclusive lock; returns the new task."""
+def update_task(tid, when=None, **fields):
+    """Read-modify-write a task under an exclusive lock; returns the new task.
+    With `when`, the change is made only if when(task) is true under the
+    lock; otherwise nothing is written and None is returned."""
     private_dir(TASKS_DIR)
     with private_open(task_path(tid) + ".lock") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         task = load_task(tid)
-        if task is None:
+        if task is None or (when is not None and not when(task)):
             return None
         task.update(fields)
         task["updatedAt"] = now()
@@ -794,13 +805,17 @@ def cmd_new(a):
         if not isinstance(text, dict):
             die("--stdin-json expects a JSON object")
         a.title, a.prompt = str(text.get("title") or ""), str(text.get("prompt") or "")
+        for key, attr in (("maxFiles", "max_files"), ("maxLines", "max_lines")):
+            if text.get(key) is not None:
+                setattr(a, attr, text[key])
     if not a.title and not a.prompt:
         die("give the task a --title or a --prompt (or use -i)")
     prompt = a.prompt
     if prompt == "-" and not a.stdin_json:
         prompt = sys.stdin.read()
     try:
-        task = start_task(cfg, a.agent, a.model, a.effort, a.title, prompt, a.cwd, a.extra)
+        limits = resolve_limits(cfg, parse_limit(a.max_files, "--max-files"), parse_limit(a.max_lines, "--max-lines"))
+        task = start_task(cfg, a.agent, a.model, a.effort, a.title, prompt, a.cwd, a.extra, limits=limits)
     except TaskError as e:
         die(str(e))
     if a.json:
@@ -817,10 +832,12 @@ def task_label(task, agent=None):
                                   task.get("effort")) if x)
 
 
-def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, origin="", remember=True):
+def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, origin="", remember=True, limits=None):
     """Create a task and start its hidden terminal; returns the task record.
     `remember` saves agent, model, effort and folder as the picker's next
-    defaults; tasks started by other programs (MCP) only add to recent folders."""
+    defaults; tasks started by other programs (MCP) only add to recent folders.
+    `limits` is the change-size guard ({"files", "lines"}); None means the
+    config defaults."""
     agent = agent_by_id(agent_id or "")
     if agent is None:
         raise TaskError(f"unknown agent {agent_id!r}; see `speakeasy agents`")
@@ -848,6 +865,16 @@ def start_task(cfg, agent_id, model, effort, title, prompt, cwd, extra=None, ori
         "detail": "", "unseen": False, "createdAt": now(), "updatedAt": now(),
         "exitCode": None, "sessionId": "",
     }
+    task["limits"] = limits if limits is not None else resolve_limits(cfg)
+    # The baseline is recorded for every task in a repository, so `limit`
+    # can still add a limit to a task started without one.
+    root, base = git_baseline(cwd)
+    if root:
+        task.update(gitRoot=root, baseCommit=base)
+    else:
+        task["guardNote"] = f"Change-size guard is off for this task: {base}."
+        if limits_on(task["limits"]):
+            task["detail"] = task["guardNote"]
     if origin:
         task["origin"] = origin
     private_dir(TASKS_DIR)
@@ -1008,6 +1035,8 @@ def watch_quiet(tid, agent, stop):
     quiet = float(config().get("quietSeconds") or 20)
     last, changed_at, announced = None, time.time(), False
     while not stop.wait(2.0):
+        if not hooked:
+            check_limits(tid)
         cur = capture(tid, 80)
         t = time.time()
         if cur != last:
@@ -1038,6 +1067,206 @@ def watch_quiet(tid, agent, stop):
                    generic="A Speakeasy task is waiting")
 
 
+# ----------------------------------------------------------------- guard --
+# The change-size guard. A task may carry limits ({"files": N, "lines": N},
+# 0 = off). At start Speakeasy records the git repository around the task's
+# folder and its HEAD; the change is then the diff from that commit to the
+# working tree plus untracked, non-ignored files, so commits made during the
+# task still count. Past a limit the agent is interrupted once and the task
+# waits for you, until `speakeasy limit` sets new limits.
+
+EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # what an unborn HEAD is compared with
+GUARD_TIMEOUT = 4          # seconds per git command; a hook must never hang
+# Checks of one task are spaced by 20 times what the last measurement took,
+# at most GUARD_INTERVAL seconds: a small repository is measured after every
+# edit, a large one costs no more than about 5% of the time.
+GUARD_INTERVAL = 5
+# Claude tools that never change files: no measurement after them.
+READ_ONLY_TOOLS = {"Read", "Glob", "Grep", "LS", "WebFetch", "WebSearch", "TodoWrite", "TodoRead",
+                   "ExitPlanMode", "AskUserQuestion", "ToolSearch", "ListMcpResourcesTool"}
+UNTRACKED_READ_MAX = 1 << 20  # bytes read per untracked file when counting lines
+GIT_SAFE = ["-c", "core.fsmonitor=false", "-c", "diff.external=", "--no-optional-locks"]
+
+
+def git(root, *args, timeout=GUARD_TIMEOUT):
+    """Run git quietly; its stdout as text, or None if it failed or took too long."""
+    try:
+        r = subprocess.run(["git", *GIT_SAFE, "-C", root, *args], capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    out = r.stdout
+    return out.decode(errors="surrogateescape") if isinstance(out, bytes) else out
+
+
+def git_baseline(cwd):
+    """(repo root, starting commit) for a folder, or (None, why not)."""
+    if not shutil.which("git"):
+        return None, "git is not installed"
+    root = (git(cwd, "rev-parse", "--show-toplevel") or "").strip()
+    if not root:
+        return None, "not in a git repository"
+    head = (git(root, "rev-parse", "--verify", "-q", "HEAD") or "").strip()
+    return root, head or EMPTY_TREE
+
+
+def count_lines(path):
+    """Lines in an untracked file, as git would count it added: binary is 0."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(UNTRACKED_READ_MAX)
+    except OSError:
+        return 0
+    if b"\0" in data[:8000]:
+        return 0
+    return data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
+
+
+def measure_change(root, base):
+    """(files, lines) changed from `base` to the working tree, untracked
+    files included; None if git could not say in time."""
+    out = git(root, "diff", "--numstat", "-M", "--no-ext-diff", "--no-textconv", base, "--")
+    if out is None:
+        return None
+    files = lines = 0
+    for row in out.splitlines():
+        added, _, rest = row.partition("\t")
+        deleted, _, _ = rest.partition("\t")
+        files += 1
+        lines += (int(added) if added.isdigit() else 0) + (int(deleted) if deleted.isdigit() else 0)
+    out = git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if out is None:
+        return None
+    for name in out.split("\0"):
+        if name:
+            files += 1
+            lines += count_lines(os.path.join(root, name))
+    return files, lines
+
+
+def parse_limit(value, what):
+    """A limit from the command line, JSON or config: an int >= 0, or None if unset."""
+    if value is None or value == "":
+        return None
+    if isinstance(value, bool):
+        raise TaskError(f"{what} must be a whole number")
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        raise TaskError(f"{what} must be a whole number, not {value!r}")
+    if n < 0 or n != float(value):
+        raise TaskError(f"{what} must be 0 (off) or more, not {value!r}")
+    return n
+
+
+def default_limits(cfg):
+    out = {}
+    for key, cfg_key in (("files", "maxFiles"), ("lines", "maxLines")):
+        try:
+            out[key] = parse_limit(cfg.get(cfg_key), cfg_key) or 0
+        except TaskError:
+            out[key] = 0
+    return out
+
+
+def resolve_limits(cfg, files=None, lines=None):
+    """Per-task values over the config defaults; 0 turns one off."""
+    out = default_limits(cfg)
+    if files is not None:
+        out["files"] = files
+    if lines is not None:
+        out["lines"] = lines
+    return out
+
+
+def limits_on(limits):
+    return bool(limits) and any((limits.get(k) or 0) > 0 for k in ("files", "lines"))
+
+
+def over_limit(changed, limits):
+    files, lines = changed
+    return (limits.get("files") or 0) > 0 and files > limits["files"] or \
+        (limits.get("lines") or 0) > 0 and lines > limits["lines"]
+
+
+def limit_text(limits):
+    f, ln = limits.get("files") or 0, limits.get("lines") or 0
+    return f"{f or 'off'} / {ln or 'off'}"
+
+
+def trip_detail(changed, limits):
+    return f"Stopped: {changed[0]} files / {changed[1]} lines changed (limit {limit_text(limits)})"
+
+
+def guard_stamp(tid):
+    return os.path.join(TASKS_DIR, f"{tid}.checked")
+
+
+def throttled(tid):
+    """True if this task was measured too recently. The stamp file's mtime
+    is when, and its text how many seconds that measurement took."""
+    stamp = guard_stamp(tid)
+    try:
+        with open(stamp) as f:
+            took = float(f.read().strip() or 0)
+        return time.time() - os.path.getmtime(stamp) < min(GUARD_INTERVAL, 20 * took)
+    except (OSError, ValueError):
+        return False
+
+
+def stamp_checked(tid, took):
+    try:
+        with private_open(guard_stamp(tid)) as f:
+            f.write(f"{took:.4f}\n")
+    except OSError:
+        pass
+
+
+def interrupt(tid, agent):
+    for key in (agent or {}).get("interruptKeys") or ["Escape"]:
+        tmux("send-keys", "-t", session(tid), key)
+
+
+def check_limits(tid, force=False, send_interrupt=True):
+    """Measure a task's change and stop it if it is over a limit. Returns
+    the task if this call tripped the guard, else None. Cheap when the task
+    has no limits; measurements are spaced by their own cost (see
+    GUARD_INTERVAL) unless forced."""
+    task = load_task(tid)
+    if not task or task.get("status") in FINISHED or task.get("limitTripped"):
+        return None
+    limits = task.get("limits") or {}
+    if not (limits_on(limits) and task.get("gitRoot") and task.get("baseCommit")):
+        return None
+    if not force and throttled(tid):
+        return None
+    started = time.monotonic()
+    changed = measure_change(task["gitRoot"], task["baseCommit"])
+    stamp_checked(tid, GUARD_INTERVAL if changed is None else time.monotonic() - started)
+    if changed is None:
+        return None
+    size = {"files": changed[0], "lines": changed[1]}
+    if not over_limit(changed, limits):
+        if task.get("changed") != size:
+            update_task(tid, changed=size)
+        return None
+    detail = trip_detail(changed, limits)
+    # Under the task's lock, so two hooks racing trip it only once.
+    task = update_task(tid, when=lambda t: not t.get("limitTripped") and t.get("limits") == limits,
+                       status="needs-you", detail=detail, unseen=True, changed=size,
+                       limitTripped=True, limitHold=True)
+    if task is None:
+        return None
+    if send_interrupt:
+        interrupt(tid, agent_by_id(task["agent"]))
+    notify(task, f"{task['title']} needs you",
+           f"{detail}. Raise it with `speakeasy limit {tid}`, then send \"continue\".", urgency="critical",
+           generic="A Speakeasy task needs you")
+    return task
+
+
 # ------------------------------------------------------------------ hooks --
 
 def cmd_hook(a):
@@ -1061,9 +1290,22 @@ def cmd_hook(a):
     if task is None or task.get("status") in FINISHED:
         return
     ev = a.event
+    if ev == "PostToolUse" and payload.get("tool_name") not in READ_ONLY_TOOLS or ev == "Stop" or \
+            (ev == "codex" and payload.get("type") == "agent-turn-complete"):
+        # A turn that has already ended needs no interrupt, and its last
+        # check is not throttled away.
+        ended = ev != "PostToolUse"
+        if check_limits(a.id, force=ended, send_interrupt=not ended):
+            return
+        task = load_task(a.id) or task
+        if task.get("limitHold"):
+            return  # stopped by the guard: it stays needs-you until you answer
     if ev == "SessionStart":
         update_task(a.id, status="running", sessionId=payload.get("session_id", task.get("sessionId", "")))
-    elif ev in ("UserPromptSubmit", "PostToolUse"):
+    elif ev == "UserPromptSubmit":
+        if task.get("status") != "running" or task.get("limitHold"):
+            update_task(a.id, status="running", detail="", unseen=False, pendingAsk="", limitHold=False)
+    elif ev == "PostToolUse":
         if task.get("status") != "running":
             update_task(a.id, status="running", detail="", unseen=False, pendingAsk="")
     elif ev == "PermissionRequest":
@@ -1324,6 +1566,8 @@ SETTINGS = {
     "default-cwd": ("defaultCwd", lambda v: v),
     "quiet-seconds": ("quietSeconds", lambda v: max(5, min(600, int(v)))),
     "terminal": ("terminal", lambda v: v),
+    "max-files": ("maxFiles", lambda v: parse_limit(v, "max-files") or 0),
+    "max-lines": ("maxLines", lambda v: parse_limit(v, "max-lines") or 0),
 }
 
 
@@ -1331,7 +1575,7 @@ def cmd_set(a):
     key, parse = SETTINGS[a.key]
     try:
         value = parse(a.value)
-    except (KeyError, ValueError):
+    except (KeyError, ValueError, TaskError):
         die(f"bad value for {a.key}: {a.value!r}")
     if a.key == "default-cwd" and not os.path.isdir(os.path.expanduser(value)):
         die(f"folder does not exist: {value}")
@@ -1408,6 +1652,49 @@ def cmd_send(a):
         text = sys.stdin.read().rstrip("\n")
     wait_for_first_prompt(t)
     paste(t["id"], text)
+    # Answering a task the guard stopped sets it going again. (Claude's
+    # UserPromptSubmit hook does the same; agents without hooks need this.)
+    update_task(t["id"], when=lambda x: x.get("limitHold"), status="running", detail="", limitHold=False)
+
+
+def cmd_limit(a):
+    """Show or change a task's change-size limits. Changing them re-arms the
+    guard; the baseline stays the commit the task started from."""
+    t = resolve(a.ref)
+    try:
+        files, lines = parse_limit(a.max_files, "--max-files"), parse_limit(a.max_lines, "--max-lines")
+    except TaskError as e:
+        die(str(e))
+    limits = dict(t.get("limits") or {"files": 0, "lines": 0})
+    change = a.off or files is not None or lines is not None
+    if a.off:
+        limits = {"files": 0, "lines": 0}
+    if files is not None:
+        limits["files"] = files
+    if lines is not None:
+        limits["lines"] = lines
+    if change and limits_on(limits) and not t.get("gitRoot"):
+        die(t.get("guardNote") or "this task has no git baseline, so its change cannot be measured")
+    if change:
+        fields = {"limits": limits, "limitTripped": False}
+        if t.get("limitHold"):
+            fields["detail"] = f"Stopped by the change-size guard; limit now {limit_text(limits)}. Send \"continue\" to resume."
+        t = update_task(t["id"], **fields)
+    changed = measure_change(t["gitRoot"], t["baseCommit"]) if t.get("gitRoot") else None
+    if a.json:
+        print(json.dumps({"id": t["id"], "limits": t.get("limits"), "tripped": bool(t.get("limitTripped")),
+                          "changed": {"files": changed[0], "lines": changed[1]} if changed else None,
+                          "gitRoot": t.get("gitRoot", ""), "baseCommit": t.get("baseCommit", ""),
+                          "note": t.get("guardNote", "")}))
+        return
+    print(f"{t['id']}  limit {limit_text(t.get('limits') or {})} (files / lines)"
+          + ("  [tripped]" if t.get("limitTripped") else ""))
+    if changed:
+        print(f"changed: {changed[0]} files / {changed[1]} lines since {t['baseCommit'][:12]} in {tilde(t['gitRoot'])}")
+        if change and limits_on(limits) and over_limit(changed, limits):
+            print("warning: already over the new limit; the task will be stopped again at its next step")
+    elif t.get("guardNote"):
+        print(t["guardNote"])
 
 
 def wait_for_first_prompt(t, timeout=60):
@@ -1459,7 +1746,7 @@ def cmd_stop(a):
 def cmd_rm(a):
     t = resolve(a.ref)
     stop_task(t)
-    for p in (task_path(t["id"]), task_path(t["id"]) + ".lock"):
+    for p in (task_path(t["id"]), task_path(t["id"]) + ".lock", guard_stamp(t["id"])):
         try:
             os.remove(p)
         except OSError:
@@ -1482,7 +1769,7 @@ def cmd_clear(a):
             kept += 1
             continue
         tmux("kill-session", "-t", session(t["id"]))
-        for p in (task_path(t["id"]), task_path(t["id"]) + ".lock"):
+        for p in (task_path(t["id"]), task_path(t["id"]) + ".lock", guard_stamp(t["id"])):
             try:
                 os.remove(p)
             except OSError:
@@ -1642,7 +1929,9 @@ MCP_TOOLS = [
          "model": {"type": "string", "description": "A model id from list_agents for that agent; omit or '' for the agent's default."},
          "effort": {"type": "string", "description": "An effort level the agent and model accept (see list_agents); omit for the default."},
          "repo": {"type": "string", "description": "Repository to work in: GitHub URL, 'owner/name' or name. Must be checked out locally (see find_repo)."},
-         "cwd": {"type": "string", "description": "Folder to work in (absolute or ~/...). Takes precedence over repo."}},
+         "cwd": {"type": "string", "description": "Folder to work in (absolute or ~/...). Takes precedence over repo."},
+         "max_files": {"type": "integer", "minimum": 1, "description": "Stop the agent and ask the user once the task has changed more than this many files in its git repository. Can only tighten the user's own default."},
+         "max_lines": {"type": "integer", "minimum": 1, "description": "Same, for lines added + deleted."}},
          "required": ["title", "description", "agent"], "additionalProperties": False},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False}},
     {"name": "list_tasks",
@@ -1696,8 +1985,15 @@ def mcp_create_task(args, client):
             raise TaskError(f"{args['repo']!r} is checked out in several places; give `cwd` as one of: "
                             + ", ".join(h["path"] for h in hits))
         cwd = hits[0]["path"]
+    # A program may tighten the user's change-size limits, never loosen or
+    # turn them off.
+    limits = default_limits(cfg)
+    for key in ("files", "lines"):
+        n = parse_limit(args.get("max_" + key), "max_" + key)
+        if n:
+            limits[key] = min(n, limits[key]) if limits[key] else n
     task = start_task(cfg, aid, model, str(args.get("effort") or ""), title, prompt, cwd,
-                      origin=client or "mcp", remember=False)
+                      origin=client or "mcp", remember=False, limits=limits)
     return {"id": task["id"], "title": task["title"], "status": task["status"], "cwd": task["cwd"],
             "agent": task_label(task, agent)}
 
@@ -1706,7 +2002,8 @@ def mcp_list_tasks(args, client):
     tasks = sorted(reconcile(all_tasks()), key=sort_key)
     if args.get("active_only"):
         tasks = [t for t in tasks if t.get("status") in LIVE]
-    keys = ("id", "title", "status", "detail", "agent", "model", "effort", "cwd", "origin", "createdAt", "updatedAt")
+    keys = ("id", "title", "status", "detail", "agent", "model", "effort", "cwd", "origin", "limits",
+            "createdAt", "updatedAt")
     return {"tasks": [{k: t.get(k, "") for k in keys} for t in tasks]}
 
 
@@ -1828,8 +2125,14 @@ def main(argv=None):
     s.add_argument("-C", "--cwd", default="")
     s.add_argument("-i", "--interactive", action="store_true", help="ask for everything")
     s.add_argument("-o", "--open", action="store_true", help="also open its terminal now")
+    s.add_argument("--max-files", metavar="N", default=None,
+                   help="stop the task once it has changed more than N files in its git repo (0 = off; "
+                        "default: `set max-files`)")
+    s.add_argument("--max-lines", metavar="N", default=None,
+                   help="stop the task once more than N lines are added + deleted (0 = off; default: `set max-lines`)")
     s.add_argument("--stdin-json", action="store_true",
-                   help='read {"title": ..., "prompt": ...} as one line of JSON on stdin')
+                   help='read {"title": ..., "prompt": ...} as one line of JSON on stdin '
+                        '(also "maxFiles" and "maxLines")')
     s.add_argument("--json", action="store_true")
     s.add_argument("extra", nargs="*", help="extra agent arguments, after --")
     s.set_defaults(fn=cmd_new)
@@ -1857,6 +2160,17 @@ def main(argv=None):
     s.add_argument("ref")
     s.add_argument("text", nargs="+")
     s.set_defaults(fn=cmd_send)
+
+    s = sub.add_parser("limit", help="show or change a task's change-size limit (--max-files, --max-lines, --off)",
+                       description="Show a task's change-size limits and how much it has changed since it started, "
+                                   "or set new ones. Setting them re-arms a guard that has stopped the task; then "
+                                   "`speakeasy send <task> continue`.")
+    s.add_argument("ref")
+    s.add_argument("--max-files", metavar="N", default=None, help="files changed (0 = off)")
+    s.add_argument("--max-lines", metavar="N", default=None, help="lines added + deleted (0 = off)")
+    s.add_argument("--off", action="store_true", help="turn both limits off for this task")
+    s.add_argument("--json", action="store_true")
+    s.set_defaults(fn=cmd_limit)
 
     s = sub.add_parser("rename", help="rename a task")
     s.add_argument("ref")
@@ -1886,7 +2200,8 @@ def main(argv=None):
     s.add_argument("--show", action="append", default=[], metavar="AGENT")
     s.set_defaults(fn=cmd_agents)
 
-    s = sub.add_parser("set", help="change a setting: notify on|off, default-cwd PATH, quiet-seconds N, terminal CMD")
+    s = sub.add_parser("set", help="change a setting: notify on|off, default-cwd PATH, quiet-seconds N, terminal CMD, "
+                                    "max-files N, max-lines N (0 = off)")
     s.add_argument("key", choices=sorted(SETTINGS))
     s.add_argument("value")
     s.set_defaults(fn=cmd_set)

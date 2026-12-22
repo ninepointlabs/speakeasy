@@ -805,5 +805,286 @@ class EndToEnd(unittest.TestCase):
         self.assertNotIn('"--title=" + title', qml)
         self.assertNotIn('"--prompt=" + prompt', qml)
 
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1",
+               GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
+               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid")
+
+
+def git_repo(files=None):
+    """A real temporary repository with one commit of `files` {name: text}."""
+    path = tempfile.mkdtemp(dir=TMP)
+    subprocess.run(["git", "init", "-q", path], check=True, env=GIT_ENV)
+    for name, text in (files or {"a.txt": "one\ntwo\nthree\n"}).items():
+        write(os.path.join(path, name), text)
+    subprocess.run(["git", "-C", path, "add", "-A"], check=True, env=GIT_ENV)
+    subprocess.run(["git", "-C", path, "commit", "-q", "-m", "start"], check=True, env=GIT_ENV)
+    return path
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def not_a_repo():
+    path = tempfile.mkdtemp(dir=TMP)
+    # Keep git from finding a repository above the temp folder.
+    os.environ["GIT_CEILING_DIRECTORIES"] = os.path.dirname(path)
+    return path
+
+
+def quiet_tmux(*args, **kw):
+    return subprocess.CompletedProcess(args, 0, "", "")
+
+
+class Guard(unittest.TestCase):
+    def setUp(self):
+        self.saved = se.load_json(se.CONFIG_PATH, {})
+        self.keys = []
+        tmux = mock.patch.object(se, "tmux", side_effect=self.fake_tmux)
+        tmux.start()
+        self.addCleanup(tmux.stop)
+
+    def tearDown(self):
+        se.write_json(se.CONFIG_PATH, self.saved)
+        os.environ.pop("GIT_CEILING_DIRECTORIES", None)
+
+    def fake_tmux(self, *args, **kw):
+        if args and args[0] == "send-keys":
+            self.keys.append(args[-1])
+        return quiet_tmux(*args)
+
+    def new(self, *args, stdin=None):
+        out = io.StringIO()
+        old = sys.stdin
+        sys.stdin = io.StringIO(stdin or "")
+        try:
+            with mock.patch.object(sys, "stdout", out):
+                se.main(["new", "--json", "-a", "fake"] + list(args))
+        finally:
+            sys.stdin = old
+        return json.loads(out.getvalue())
+
+    # options and storage
+
+    def test_flags_are_stored_with_a_baseline(self):
+        repo = git_repo()
+        head = subprocess.run(["git", "-C", repo, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        t = self.new("-t", "x", "-C", repo, "--max-files", "3", "--max-lines", "40")
+        self.assertEqual(t["limits"], {"files": 3, "lines": 40})
+        self.assertEqual((t["gitRoot"], t["baseCommit"]), (os.path.realpath(repo), head))
+        # A folder inside the repo measures the whole repo.
+        os.makedirs(os.path.join(repo, "sub"))
+        t = self.new("-t", "x", "-C", os.path.join(repo, "sub"), "--max-files", "1")
+        self.assertEqual(t["gitRoot"], os.path.realpath(repo))
+        listed = {x["id"]: x for x in json.loads(self.capture(["ls", "--json"]))}
+        self.assertEqual(listed[t["id"]]["limits"], {"files": 1, "lines": 0})
+
+    def test_stdin_json_and_bad_values(self):
+        repo = git_repo()
+        t = self.new("--stdin-json", "-C", repo, stdin=json.dumps({"title": "x", "maxFiles": 2, "maxLines": 9}) + "\n")
+        self.assertEqual(t["limits"], {"files": 2, "lines": 9})
+        for bad in ("-1", "lots", "2.5"):
+            with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr", io.StringIO()):
+                self.new("-t", "x", "-C", repo, "--max-files", bad)
+
+    def test_config_defaults_and_per_task_override(self):
+        repo = git_repo()
+        self.assertEqual(self.new("-t", "x", "-C", repo)["limits"], {"files": 0, "lines": 0})  # off by default
+        with mock.patch.object(sys, "stdout", io.StringIO()):
+            se.main(["set", "max-files", "15"])
+            se.main(["set", "max-lines", "400"])
+        cfg = se.load_json(se.CONFIG_PATH, {})
+        self.assertEqual((cfg["maxFiles"], cfg["maxLines"]), (15, 400))
+        self.assertEqual(self.new("-t", "x", "-C", repo)["limits"], {"files": 15, "lines": 400})
+        self.assertEqual(self.new("-t", "x", "-C", repo, "--max-files", "0")["limits"], {"files": 0, "lines": 400})
+        self.assertEqual(self.new("-t", "x", "-C", repo, "--max-lines", "50")["limits"], {"files": 15, "lines": 50})
+        with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr", io.StringIO()):
+            se.main(["set", "max-files", "-3"])
+
+    def test_mcp_can_only_tighten(self):
+        repo = git_repo()
+        se.write_json(se.CONFIG_PATH, dict(self.saved, maxFiles=10))
+        out, err = mcp_call("create_task", {"title": "x", "description": "y", "agent": "fake", "cwd": repo,
+                                            "max_files": 50, "max_lines": 30})
+        self.assertFalse(err, out)
+        self.assertEqual(se.load_task(out["id"])["limits"], {"files": 10, "lines": 30})
+        out, err = mcp_call("create_task", {"title": "x", "description": "y", "agent": "fake", "cwd": repo,
+                                            "max_files": 4})
+        self.assertEqual(se.load_task(out["id"])["limits"], {"files": 4, "lines": 0})
+
+    # measuring
+
+    def test_measure_tracked_untracked_and_committed(self):
+        repo = git_repo({"a.txt": "one\ntwo\nthree\n", ".gitignore": "build/\n"})
+        root, base = se.git_baseline(repo)
+        self.assertEqual(se.measure_change(root, base), (0, 0))
+        write(os.path.join(repo, "a.txt"), "one\nTWO\nthree\n")        # 1 added, 1 deleted
+        self.assertEqual(se.measure_change(root, base), (1, 2))
+        write(os.path.join(repo, "new.py"), "x = 1\ny = 2\nz = 3")    # untracked, no final newline
+        write(os.path.join(repo, "build", "out.txt"), "ignored\n" * 50)
+        self.assertEqual(se.measure_change(root, base), (2, 5))
+        subprocess.run(["git", "-C", repo, "add", "-A"], check=True, env=GIT_ENV)
+        subprocess.run(["git", "-C", repo, "commit", "-q", "-m", "work"], check=True, env=GIT_ENV)
+        # Committing during the task does not hide the change.
+        self.assertEqual(se.measure_change(root, base), (2, 5))
+        write(os.path.join(repo, "c.txt"), "c\n")
+        os.remove(os.path.join(repo, "a.txt"))                         # 3 deleted lines (was committed as changed)
+        self.assertEqual(se.measure_change(root, base), (3, 3 + 3 + 1))
+
+    def test_repo_without_commits_counts_everything(self):
+        repo = tempfile.mkdtemp(dir=TMP)
+        subprocess.run(["git", "init", "-q", repo], check=True, env=GIT_ENV)
+        root, base = se.git_baseline(repo)
+        self.assertEqual(base, se.EMPTY_TREE)
+        write(os.path.join(repo, "a.txt"), "1\n2\n")
+        self.assertEqual(se.measure_change(root, base), (1, 2))
+
+    # tripping
+
+    def limited_task(self, tid, agent="claude", **limits):
+        repo = git_repo()
+        root, base = se.git_baseline(repo)
+        make_task(tid, agent=agent, cwd=repo, gitRoot=root, baseCommit=base, limits=limits)
+        for i in range(3):
+            write(os.path.join(repo, f"f{i}.txt"), "x\n" * 10)
+        return repo
+
+    def test_trip_fires_once_and_holds(self):
+        self.limited_task("bad001", files=2, lines=0)
+        t = hook("bad001", "PostToolUse", {"tool_name": "Write"})
+        self.assertEqual(t["status"], "needs-you")
+        self.assertEqual(t["detail"], "Stopped: 3 files / 30 lines changed (limit 2 / off)")
+        self.assertTrue(t["limitTripped"] and t["limitHold"])
+        self.assertEqual(self.keys, ["Escape"])
+        # More tool calls finishing, and the turn ending, neither re-interrupt
+        # nor hide the stop.
+        hook("bad001", "PostToolUse", {"tool_name": "Write"})
+        t = hook("bad001", "Stop", {"last_assistant_message": "All done"})
+        self.assertEqual((t["status"], self.keys), ("needs-you", ["Escape"]))
+        self.assertIsNone(se.check_limits("bad001", force=True))
+        # You answer: it runs again, and stays untripped-off until limits change.
+        t = hook("bad001", "UserPromptSubmit")
+        self.assertEqual((t["status"], t["limitHold"], t["limitTripped"]), ("running", False, True))
+        t = hook("bad001", "Stop", {"last_assistant_message": "All done"})
+        self.assertEqual(t["status"], "ready")
+        self.assertEqual(self.keys, ["Escape"])
+
+    def test_under_the_limit_nothing_happens(self):
+        self.limited_task("c0ffee", files=5, lines=100)
+        t = hook("c0ffee", "PostToolUse", {"tool_name": "Write"})
+        self.assertEqual(t["status"], "running")
+        self.assertEqual(t["changed"], {"files": 3, "lines": 30})
+        self.assertEqual(self.keys, [])
+
+    def test_lines_limit_and_stop_trips_without_interrupt(self):
+        self.limited_task("bad002", files=0, lines=20)
+        t = hook("bad002", "Stop", {"last_assistant_message": "Wrote them"})
+        self.assertEqual(t["status"], "needs-you")
+        self.assertIn("(limit off / 20)", t["detail"])
+        self.assertEqual(self.keys, [])  # the turn was over already
+
+    def test_checks_are_throttled_by_their_cost_and_skip_read_only_tools(self):
+        repo = self.limited_task("7a7a01", files=5)
+        hook("7a7a01", "PostToolUse", {"tool_name": "Write"})
+        for i in range(3, 8):
+            write(os.path.join(repo, f"f{i}.txt"), "x\n")
+        self.assertEqual(hook("7a7a01", "PostToolUse", {"tool_name": "Read"})["status"], "running")
+        # A slow repository (1 s per measurement) waits the 5 s maximum.
+        with open(se.guard_stamp("7a7a01"), "w") as f:
+            f.write("1.0\n")
+        self.assertEqual(hook("7a7a01", "PostToolUse", {"tool_name": "Edit"})["status"], "running")
+        os.utime(se.guard_stamp("7a7a01"), (0, 0))
+        self.assertEqual(hook("7a7a01", "PostToolUse", {"tool_name": "Edit"})["status"], "needs-you")
+
+    def test_a_fast_repository_is_checked_after_every_edit(self):
+        repo = self.limited_task("7a7a02", files=3)
+        hook("7a7a02", "PostToolUse", {"tool_name": "Write"})
+        write(os.path.join(repo, "one-more.txt"), "x\n")
+        # A 5 ms measurement 0.2 s ago: 20 x 5 ms has passed, so it measures again.
+        with open(se.guard_stamp("7a7a02"), "w") as f:
+            f.write("0.005\n")
+        os.utime(se.guard_stamp("7a7a02"), (time.time() - 0.2,) * 2)
+        self.assertEqual(hook("7a7a02", "PostToolUse", {"tool_name": "Write"})["status"], "needs-you")
+
+    def test_limit_command_rearms_and_send_resumes(self):
+        self.limited_task("11a001", agent="fake", files=2)
+        se.check_limits("11a001", force=True)
+        out = self.capture(["limit", "11a001", "--max-files", "5", "--max-lines", "100"])
+        self.assertIn("limit 5 / 100", out)
+        t = se.load_task("11a001")
+        self.assertEqual((t["limits"], t["limitTripped"], t["status"]), ({"files": 5, "lines": 100}, False, "needs-you"))
+        self.assertIn("send \"continue\"", t["detail"].lower())
+        self.assertIn("already over", self.capture(["limit", "11a001", "--max-files", "1"]))
+        self.capture(["limit", "11a001", "--off"])
+        self.assertEqual(se.load_task("11a001")["limits"], {"files": 0, "lines": 0})
+        with mock.patch.object(se, "live_sessions", return_value={se.session("11a001"): False}), \
+                mock.patch.object(se, "paste"):
+            se.main(["send", "11a001", "continue"])
+        t = se.load_task("11a001")
+        self.assertEqual((t["status"], t["limitHold"]), ("running", False))
+        self.assertIsNone(se.check_limits("11a001", force=True))  # off now
+        info = json.loads(self.capture(["limit", "11a001", "--json"]))
+        self.assertEqual(info["changed"], {"files": 3, "lines": 30})
+
+    def test_inactive_outside_git(self):
+        folder = not_a_repo()
+        t = self.new("-t", "x", "-C", folder, "--max-files", "1")
+        self.assertNotIn("gitRoot", t)
+        self.assertEqual(t["detail"], "Change-size guard is off for this task: not in a git repository.")
+        write(os.path.join(folder, "a"), "1\n")
+        write(os.path.join(folder, "b"), "1\n")
+        self.assertIsNone(se.check_limits(t["id"], force=True))
+        with self.assertRaises(SystemExit), mock.patch.object(sys, "stderr", io.StringIO()):
+            se.main(["limit", t["id"], "--max-files", "3"])
+        # Without limits there is nothing to say.
+        self.assertEqual(self.new("-t", "x", "-C", folder)["detail"], "")
+
+    def capture(self, argv):
+        out = io.StringIO()
+        with mock.patch.object(sys, "stdout", out):
+            se.main(argv)
+        return out.getvalue()
+
+
+class GuardEndToEnd(unittest.TestCase):
+    """A watched (hookless) agent that writes too many files is stopped by the poll loop."""
+
+    def setUp(self):
+        self.cfg_path = os.path.join(TMP, "config", "speakeasy", "config.json")
+        with open(self.cfg_path) as f:
+            self.saved = f.read()
+        writer = os.path.join(TMP, "writer-agent")
+        with open(writer, "w") as f:
+            f.write('#!/bin/sh\nfor i in 1 2 3 4; do echo "line $i" > "w$i.txt"; done\necho wrote\nsleep 30\n')
+        os.chmod(writer, 0o755)
+        cfg = json.loads(self.saved)
+        cfg["agents"]["writer"] = {"name": "Writer", "bin": writer, "prompt": "arg", "models": [""]}
+        with open(self.cfg_path, "w") as f:
+            json.dump(cfg, f)
+
+    def tearDown(self):
+        with open(self.cfg_path, "w") as f:
+            f.write(self.saved)
+        subprocess.run(["tmux", "-L", se.SOCKET, "kill-server"], capture_output=True)
+
+    def test_writer_is_stopped(self):
+        repo = git_repo()
+        r = EndToEnd.run_cli(self, "new", "--json", "-a", "writer", "-t", "Writer", "-p", "go", "-C", repo,
+                             "--max-files", "2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        tid = json.loads(r.stdout)["id"]
+        for _ in range(40):
+            t = se.load_task(tid)
+            if t.get("limitTripped") or t["status"] in se.FINISHED:
+                break
+            time.sleep(0.25)
+        self.assertEqual(t["status"], "needs-you")
+        self.assertEqual(t["detail"], "Stopped: 4 files / 4 lines changed (limit 2 / off)")
+        # The interrupt itself is checked in Guard: the wrapper inside tmux
+        # talks to the real socket name, not this test's.
+
+
 if __name__ == "__main__":
     unittest.main()

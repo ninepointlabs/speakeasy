@@ -45,6 +45,9 @@ name, with the ones that need you on top.
   the agent, model and effort, write the title and description, and start
   the task in the repo's local checkout. It shows up in your list like any
   other task.
+- **Keeps tasks small.** Give a task a limit on files or lines changed and
+  it is stopped, and asks for you, when its change grows past it (see
+  [Keeping tasks small](#keeping-tasks-small)).
 - **Peek without opening.** See the last lines of a task's screen right in the
   panel.
 - **Every model on offer.** Claude Code's aliases and pinned versions, the
@@ -261,6 +264,52 @@ marks the task *needs you* with the question, so open the terminal and answer:
   `~/.codex/hooks.json` in every new session until you trust them once in
   Codex itself.
 
+## Keeping tasks small
+
+A task can carry a change-size limit, so it can't quietly grow into a huge
+change. When its change passes the limit, Speakeasy interrupts the agent
+(Escape, the same key you'd press), marks the task *needs you* with the
+reason, for example `Stopped: 22 files / 610 lines changed (limit 15 / 400)`,
+and sends the usual notification. The bar panel shows that line under the
+task.
+
+```bash
+speakeasy new -t "Fix login" -p "…" -C ~/code/app --max-files 15 --max-lines 400
+speakeasy set max-files 15                    # default for every new task (0 = off, the default)
+speakeasy set max-lines 400
+speakeasy new … --max-files 0                 # no file limit for this one task
+speakeasy limit login                         # its limits, and how much it has changed so far
+speakeasy limit login --max-files 30 --max-lines 1000   # raise it (or --off) ...
+speakeasy send login "continue"               # ... and let it carry on
+```
+
+- **What counts:** files changed and lines added + deleted, from the commit
+  the task started on (HEAD of the git repository around its folder) to the
+  working tree, plus untracked files that git doesn't ignore. Commits the
+  agent makes along the way still count. A rename counts as one file. If the
+  task starts in a subfolder, the whole repository is measured, so start
+  tasks in a clean checkout if you want the numbers to be the task's alone.
+- **When it is checked:** for Claude Code after every tool call that can
+  change files and when a turn ends; for Codex when a turn ends and every 2
+  seconds; for other agents every 2 seconds. A check is `git diff --numstat`
+  plus `git ls-files` (each with a 4-second timeout), and checks of one task
+  are spaced by 20 times what the last one took, at most 5 seconds apart: a
+  small repository is checked after every edit, a large one costs at most
+  about 5% of the time. A fast agent can still get a step past the limit
+  before it is stopped.
+- **It stops once.** After a stop the guard stays tripped: answering the task
+  without changing the limit lets it carry on unchecked. Setting a limit with
+  `speakeasy limit` re-arms it against the new numbers.
+- **Not in git:** a task whose folder is not inside a git repository has no
+  guard; its detail line says so when it starts. A folder holding several
+  repositories (but not one itself) counts as not in git.
+- Tasks started from the panel use the defaults from `set`. A program
+  starting tasks over MCP can pass `max_files` / `max_lines` to tighten
+  your defaults, never to loosen or turn them off.
+- The key sent is the agent's `interruptKeys` (tmux key names, default
+  `["Escape"]`). Ctrl-C is not used by default because several agents quit
+  on it when idle.
+
 ## Command line
 
 Everything the panel does goes through `speakeasy`, so it also works on its
@@ -283,7 +332,8 @@ speakeasy clear                               # remove completed tasks you've ch
 speakeasy clear --include-unchecked           # ...and the ones you haven't looked at yet
 speakeasy agents                              # which agents are installed, which are hidden
 speakeasy agents --hide crush --show codex    # choose what the new-task picker offers
-speakeasy set notify off                      # also: default-cwd PATH, quiet-seconds N, terminal CMD
+speakeasy set notify off                      # also: default-cwd PATH, quiet-seconds N, terminal CMD, max-files N, max-lines N
+speakeasy limit login --max-files 30          # change-size limit (see Keeping tasks small)
 speakeasy models [agent] [--refresh]          # which models each offers
 speakeasy ui [new]                            # the panel, or a terminal without Omarchy
 speakeasy mcp                                 # MCP server on stdio, for other programs (below)
@@ -316,7 +366,7 @@ For Claude Code: `claude mcp add speakeasy -- ~/.local/bin/speakeasy mcp`.
 |---|---|
 | `list_agents` | Installed, visible agents with each model's label and effort levels |
 | `find_repo` | Where a repo is checked out, by GitHub URL, `owner/name` or name |
-| `create_task` | Start a task: `title`, `description`, `agent`, and optionally `model`, `effort`, and `repo` or `cwd` |
+| `create_task` | Start a task: `title`, `description`, `agent`, and optionally `model`, `effort`, `repo` or `cwd`, and `max_files` / `max_lines` (can only tighten your defaults) |
 | `list_tasks` | Tasks and their status, so a bot can avoid starting a duplicate |
 
 `find_repo` (and `create_task` with `repo`) looks at the git remotes of the
@@ -370,6 +420,7 @@ Optional, in `~/.config/speakeasy/config.json`:
 | `notify` | `false` turns notifications off |
 | `agents` | Override a built-in agent (any field) or add your own |
 | `hiddenAgents` | Agent ids left out of the new-task picker (Settings changes this); MCP clients cannot use them either |
+| `maxFiles`, `maxLines` | Change-size limits for new tasks (0 = off, the default); see [Keeping tasks small](#keeping-tasks-small) |
 | `repoRoots` | Folders `find_repo` searches for git checkouts. Default: `defaultCwd` and `~/Projects` |
 
 An agent entry takes `name`, `bin`, `models` (`""` is the agent's default),
@@ -378,7 +429,9 @@ An agent entry takes `name`, `bin`, `models` (`""` is the agent's default),
 argument, after `--`), or `flag:<name>` (passed as `<name>=<prompt>`).
 **`arg` and `flag:` are an exception you choose:** they put the prompt in the
 agent's process arguments for as long as the agent runs, where other users
-on the machine can see it. Every built-in agent uses `keys`.
+on the machine can see it. Every built-in agent uses `keys`. `interruptKeys`
+lists the tmux keys that interrupt the agent's turn without quitting it
+(default `["Escape"]`), used by the change-size guard.
 
 ## How it works
 
